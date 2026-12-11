@@ -4,7 +4,8 @@ kandev-sort - files kandev tasks that have no repository under the project they 
 in the sidebar and on the Now screen, and an agent started later gets that project's checkout.
 
 For each unarchived task with no repository it weighs, in order:
-  1. a "Folder: <path>" line (ccd-to-kandev imports carry the app chat's folder)
+  1. a "Folder: <path>" line (ccd-to-kandev imports carry the app chat's folder), which decides alone when a
+     repository holds it
   2. absolute paths in the title or description that sit inside a repository's local folder
   3. the repository's name or 1 of its aliases (ALIASES below) as a whole word in the title or description
 and files the task only when 1 repository clearly wins (the top score is at least 2 and over twice the runner-up). A task
@@ -86,6 +87,14 @@ def score(text, repos):
             return hit["id"], 10, 0
     if folder and "/scratch-workspaces/" in folder.group(1):
         return None, 0, 0
+    if folder and folder.group(1).rstrip("/") not in (HOME, "~"):
+        # a project folder decides alone: the deepest repository folder that holds it, else no project
+        here = os.path.realpath(os.path.expanduser(folder.group(1).strip()))
+        holders = [r for r in repos if r.get("local_path") and
+                   (here + "/").startswith(os.path.realpath(r["local_path"]) + "/")]
+        if holders:
+            best = max(holders, key=lambda r: len(r["local_path"]))
+            return best["id"], 10, 0
     if folder and folder.group(1).rstrip("/") not in (HOME, "~") and not any(
             r.get("local_path") and (os.path.expanduser(folder.group(1)) + "/").startswith(r["local_path"] + "/")
             for r in repos):
