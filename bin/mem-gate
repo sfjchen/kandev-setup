@@ -27,8 +27,11 @@
 # long slowdown, and the check-ins loosen it again when the logs show room. Every decision (start, wait, give up)
 # goes to ~/dev/data/mem-gate/decisions.jsonl with the signals behind it.
 # A host overrides any default in ~/.config/mem-gate (shell lines like MIN_FREE_PCT=20). Being percents, the bars
-# scale to each host's RAM. Waits up to MAX_WAIT_MIN (default 30) and exits 75, which fails the kandev session and
-# sends its session.failed alert.
+# scale to each host's RAM. -p waits up to MAX_WAIT_MIN (default 30) and exits 75.
+# `--` (kandev) holds at most HOLD_S (default 3) seconds, then starts the agent anyway and logs "start_over": kandev's
+# agentctl drops any agent that hasn't finished its ACP handshake within ~5 s, so a longer hold can never end in a
+# start. All 9 holds up to Dec 10 ended as "The agent could not start" (3 GB disk free, 55% RAM free) and 0 of 119
+# starts had waited at all.
 #
 # The count and the claim happen inside a mkdir lock (atomic), so 2 agents starting in the same second can't both
 # see room. The lock holds its owner's pid and start time and is taken over only once that process is gone. A slot
@@ -136,8 +139,13 @@ while :; do
     started "$pid" > "$D/slots/.$pid.tmp" && mv "$D/slots/.$pid.tmp" "$D/slots/$pid"; unlock
     record start $waited; break
   fi
+  if (( pid == $$ && waited >= ${HOLD_S:-3} )); then
+    started "$pid" > "$D/slots/.$pid.tmp" && mv "$D/slots/.$pid.tmp" "$D/slots/$pid"; unlock
+    echo "mem-gate: starting anyway, $why ($n agents running)" >&2; record start_over $waited; break
+  fi
   unlock
   (( waited == 0 )) && { echo "mem-gate: waiting, $why ($n agents running)" >&2; record wait 0; }
+  (( pid == $$ )) && { sleep 1; waited=$((waited + 1)); continue; }
   (( waited >= MAX_WAIT_MIN * 60 )) &&
     { echo "mem-gate: no room after $MAX_WAIT_MIN min ($why)" >&2; record give_up $waited; exit 75; }
   sleep 15; waited=$((waited + 15))
