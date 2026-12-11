@@ -1,0 +1,24 @@
+#!/bin/zsh
+# Sends a push notification to my phone through ntfy.sh (free, no account), the channel that works when kandev or
+# the main Mac is down: the worker's main-watch and notify-me's fallback use it. The phone's ntfy app subscribes to
+# a random topic kept in ~/.config/push-phone/topic (mode 600, same file on the main Mac and the worker). The topic
+# name is the only secret, so messages carry host and job names, never personal data.
+#   push-phone [-p 1-5] [-u url] "<title>" "<body>"   sends it (priority 3 by default, 4+ breaks through Focus),
+#                                            tapping it opens url when given
+#   push-phone -i [host]                     makes a topic if there is none, copies it to host (default worker1),
+#                                            prints what to subscribe to in the app
+# Exit: 0 sent, 3 no topic or ntfy.sh refused.
+T=~/.config/push-phone/topic
+if [[ $1 == -i ]]; then
+  [[ -s $T ]] ||
+      { mkdir -p ${T:h}; (umask 077; LC_ALL=C tr -dc a-z0-9 </dev/urandom | head -c 24 | sed 's/^/jc-/' > $T) }
+  ssh -o BatchMode=yes ${2:-worker1} "mkdir -p .config/push-phone && umask 077 && cat > .config/push-phone/topic" < $T
+  print "In the ntfy app (App Store), tap +, keep server ntfy.sh, subscribe to topic: $(<$T)"
+  exit 0
+fi
+p=3 u=
+while [[ $1 == -[pu] ]]; do [[ $1 == -p ]] && p=$2 || u=$2; shift 2; done
+(( $# == 2 )) || { print -u2 'usage: push-phone [-p 1-5] [-u url] "<title>" "<body>" | push-phone -i [host]'; exit 2 }
+[[ -s $T ]] || { print -u2 "push-phone: no topic, run push-phone -i"; exit 3 }
+c=(); [[ -n $u ]] && c=(-H "Click: $u")
+curl -sf --max-time 20 -H "Title: $1" -H "Priority: $p" $c -d "$2" "https://ntfy.sh/$(<$T)" >/dev/null || exit 3

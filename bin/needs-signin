@@ -1,0 +1,37 @@
+#!/bin/zsh
+# needs-signin - gets me signed in to a site so an agent can carry on, without any agent seeing a password. Any agent
+# (Claude, Codex, Antigravity, kandev) runs it when it reaches a login page. It pings me (Mac notification, plus a kandev
+# task in Review so my phone gets it when I'm away), then runs Claude in my Chrome through chrome-task, which:
+#   1. returns at once if the site already shows me signed in
+#   2. else signs in with 1Password for Claude, which fills the login and 2FA code after my Touch ID; Claude never
+#      sees or types them
+#   3. else leaves the sign-in page open and waits up to 10 min for me to sign in, then carries on by itself
+#   needs-signin <site or URL> ["<why>"] [cwd]
+# Exit 0 = signed in, 1 = blocked (reason printed). Log: ~/dev/logs/chrome-task-adhoc.log
+[[ -f ~/.config/kandev-setup/env ]] && source ~/.config/kandev-setup/env
+[[ -n $1 ]] || { sed -n '2,10p' $0 | sed 's/^# \{0,1\}//'; exit 2 }
+url=$1; [[ $url == http* ]] || url=https://$url
+site=${${url#*://}%%/*}
+why=${2:-an agent task}
+osascript -e "display notification \"For $why. Approve 1Password's Touch ID if it asks.\" with title \"Sign in to $site\"" \
+  2>/dev/null
+python3 -c 'import json,os,sys;print(json.dumps({"workspace_id":os.environ["KANDEV_WORKSPACE_ID"],
+  "workflow_id":os.environ["KANDEV_WORKFLOW_ID"],"workflow_step_id":os.environ["KANDEV_REVIEW_STEP_ID"],
+  "title":"Sign in to "+sys.argv[1],"description":"For "+sys.argv[2]+". Approve 1Password Touch ID on the Mac, "
+  "or sign in at "+sys.argv[3]+" in Chrome. The run carries on by itself once signed in.",
+  "state":"REVIEW","start_agent":False}))' $site $why $url |
+  curl -s -m 5 -X POST http://127.0.0.1:38429/api/v1/tasks -H 'Content-Type: application/json' --data-binary @- \
+    2>/dev/null | read -r resp
+tid=${${resp#*\"id\":\"}%%\"*}
+out=$(~/dev/scripts/chrome-task -p "Get me signed in to $site in my Chrome, for: $why.
+Open $url in a new tab. If the page shows I'm already signed in, close the tab and reply SIGNED_IN.
+Otherwise sign in with the 1Password tool, which fills the login and any 2FA code after I approve with Touch ID.
+Never type, read out or copy a password, 2FA code, key or token yourself, and never ask me for one in your reply.
+If 1Password is not available or has no login for $site, leave the sign-in page open and check the tab every 20
+seconds for up to 10 minutes until I have signed in by hand.
+End your reply with exactly 1 line: SIGNED_IN, or BLOCKED: <short reason>." ${3:-$HOME})
+print -r -- $out
+[[ ${${(f)out}[-1]} == SIGNED_IN* ]] || exit 1
+# archives the kandev ping once signed in, so only unresolved sign-ins stay in Review
+[[ -n $tid && $tid != *'{'* ]] && curl -s -o /dev/null -m 5 -X POST http://127.0.0.1:38429/api/v1/tasks/$tid/archive
+exit 0

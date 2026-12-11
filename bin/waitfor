@@ -1,0 +1,57 @@
+#!/bin/zsh
+# Waits for a job or a condition with a deadline, so a background watcher always ends with exactly 1 clear outcome.
+# A bare `until grep -q marker log; do sleep 20; done` stays silent forever when the job dies before writing the
+# marker (2 such loops polled for 8-10 h on Nov 19-20). The deadline counts wall-clock time, so after a laptop sleep
+# it fires on wake and brings the session back to the job.
+#   waitfor -t <max min> -j <ljob label>     ends on ~/dev/logs/<label>.done or .failed, or when the job is gone
+#                                            (a remote `ljob -r` job is asked over ssh each minute, and its host
+#                                            being unreachable keeps the wait going, since the job runs on there)
+#   waitfor -t <max min> <command...>        ends when the command succeeds (polled every -i seconds, default 20)
+#   -q <min> [-l <log>]                      also ends when the log (default: the ljob log) is quiet for q minutes
+# Run it with Bash run_in_background: its exit is the wake-up. Prints 1 status line, then the log tail.
+# Exit: 0 done, 1 failed or gone, 124 deadline passed, 125 log stalled.
+L=~/dev/logs; i=20; t= j= q= log=
+while getopts t:i:j:q:l: o; do
+  case $o in t) t=$OPTARG;; i) i=$OPTARG;; j) j=$OPTARG;; q) q=$OPTARG;; l) log=$OPTARG;; *) exit 2;; esac
+done
+shift $((OPTIND - 1))
+if [[ -z $t || ( -z $j && $# -eq 0 ) ]]; then
+  print -u2 "usage: waitfor -t <max min> [-i sec] [-q stall min] [-l log] (-j <ljob label> | <command...>)"; exit 2
+fi
+[[ -n $j && -z $log ]] && log=$L/$j.log
+[[ -n $j && -e $L/$j.remote && $i -lt 60 ]] && i=60
+end=$(( $(date +%s) + t * 60 )); last=$(date +%s); base=0
+while true; do
+  if [[ -n $j ]]; then
+    [[ -e $L/$j.done ]] && { st=DONE rc=0; break }
+    [[ -e $L/$j.failed ]] && { st="FAILED rc=$(<$L/$j.failed)" rc=1; break }
+    if [[ -e $L/$j.remote ]]; then
+      # ljob -q writes the marker here once the remote job has ended, so the checks above catch it next round
+      s=$(${0:A:h}/ljob -q $j); [[ -e $L/$j.done || -e $L/$j.failed ]] && continue
+      [[ $s == gone ]] && { st="GONE on $(head -1 $L/$j.remote) (not running, no marker)" rc=1; break }
+    elif ! launchctl print gui/$UID/dev.ljob.$j 2>/dev/null | grep -q 'state = running'; then
+      # the job writes its marker just before it unloads, so looks once more before calling it gone
+      sleep 2; [[ -e $L/$j.done || -e $L/$j.failed ]] && continue
+      st="GONE (not running, no marker)" rc=1; break
+    fi
+  else
+    # runs the probe with a 60 s limit, so a hanging probe (ssh, curl) cannot outlive the deadline
+    "$@" &>/dev/null &
+    p=$!; ( sleep 60; kill $p 2>/dev/null ) &>/dev/null &
+    k=$!; wait $p; r=$?; kill $k 2>/dev/null
+    (( r == 0 )) && { st=DONE rc=0; break }
+  fi
+  now=$(date +%s)
+  (( now >= end )) && { st="TIMEOUT after $t min, still not done" rc=124; break }
+  # a long gap between polls means the Mac slept, which aged the log too, so the stall clock restarts at the wake
+  (( now - last > i + 90 )) && base=$now
+  last=$now
+  if [[ -n $q && -e $log ]]; then
+    m=$(stat -f %m $log); (( m < base )) && m=$base
+    (( now - m > q * 60 )) && { st="STALLED (log quiet for over $q min)" rc=125; break }
+  fi
+  sleep $i
+done
+print "waitfor ${j:-$*}: $st at $(date +%H:%M)"
+[[ -e $log ]] && tail -5 $log
+exit $rc

@@ -1,0 +1,173 @@
+#!/bin/zsh
+# Pauses compiler and linker processes when RAM is nearly gone and resumes them once it recovers,
+# so many parallel builds slow down instead of freezing the Mac. Does nothing while memory is healthy.
+# Runs as the LaunchAgent local.memguard. Log: ~/Library/Logs/memguard.log.
+# Pauses the newest build or Python process first and always leaves the oldest one running so work progresses.
+# Last resort: if pressure stays critical with nothing left to pause, kills the largest paused compiler or
+# linker (a build can rerun it). Python and Go tools (compile, link, vet, golangci-lint) are only paused, never killed.
+# Critical pressure must last MG_HOLD seconds before anything is paused: 14 of the 19 episodes from Nov 9-20 cleared
+# within 2 s at 20-29% free, so pausing for them only slowed builds. Below MG_PAUSE % free it still pauses at once.
+# Tunables (env): MG_PAUSE free % that starts pausing (10), MG_RESUME free % that resumes (20), MG_HOLD seconds of
+# critical pressure before pausing (3), MG_TICK poll seconds (1), MG_KILL critical seconds before the last-resort
+# kill (20), MG_MIN smallest process worth pausing in MB (100), MG_KEEP ram.tsv rows kept (43200),
+# MG_PAT pausable process-name regex, MG_KPAT killable regex, MG_LOG log path.
+# Every MG_SAMPLE seconds (60) it appends a row to MG_TSV (~/.claude/state/ram.tsv) for tuning heavy and memguard:
+# epoch, free %, pressure level (1 normal, 2 warn, 4 critical), swap used MB, paused processes, plain and light
+# heavy slots held, heavy jobs waiting, load average, live mem-gate agents, swap-ins per minute (pages read back from
+# swap, the thrash signal). Each start keeps only the last MG_KEEP rows (43200, 30 days,
+# about 1.5 MB): the file grew 42 KB a day over Nov 21-30, and it caught the Nov 30 swap spike, so sampling stays.
+# Column 12 counts heavy jobs held back for thrashing.
+# Thrash control: when swap-ins (pages read back from swap) stay above MG_THRASH a minute (100000) for MG_THRASH_HOLD
+# seconds (60), it pauses the newest running heavy job's whole process tree and lists it in heavy.thrash, which
+# heavy reads to start no 2nd plain job meanwhile. It resumes the oldest paused job once a running heavy job ends,
+# or after MG_CALM seconds (300) without thrashing while MG_TFREE % (50) of RAM is free. At least 1 job always runs.
+# A restart resumes any job a killed run left paused.
+# Free % alone missed this: on Dec 4 three evaluate.py runs grew to 8-11 GB each (mostly compressed) on this 16 GB
+# Mac while free RAM read 32-35% and pressure only "warn", and swap-ins ran at 330-370k a minute (about 5 GB of
+# 16 KB pages) against 24 with no heavy job, so the whole Mac lagged while all 3 crawled. 2 jobs at full speed
+# finish sooner than 3 that thrash. Pressure feedback rather than fixed caps follows Meta's senpai and oomd,
+# sustained signals follow systemd-oomd, and suspending rather than killing follows Slurm's job suspend.
+
+pause=${MG_PAUSE:-10} resume=${MG_RESUME:-20} hold=${MG_HOLD:-3} tick=${MG_TICK:-1} klim=${MG_KILL:-20}
+min=${MG_MIN:-100} keep=${MG_KEEP:-43200}
+bld='clang(\+\+)?(-[0-9]+)?|cc1(plus)?|rustc|ld|ld64(\.lld)?|ld\.lld|lld|swift-frontend'
+pat=${MG_PAT:-"^($bld|compile|link|vet|golangci-lint|[Pp]ython(3(\.[0-9]+)?)?)\$"} kpat=${MG_KPAT:-"^($bld)\$"}
+crit=0 lp=0 pc=0 si0=
+thr=${MG_THRASH:-100000} thold=${MG_THRASH_HOLD:-60} tcalm=${MG_CALM:-300} tfree=${MG_TFREE:-50}
+tw=$SECONDS vsi= hot=0 cool=0 tn=0 grace=0
+typeset -a tjobs tk
+typeset -A tkid
+log=${MG_LOG:-$HOME/Library/Logs/memguard.log}
+tsv=${MG_TSV:-$HOME/.claude/state/ram.tsv} every=${MG_SAMPLE:-60} st=$HOME/.claude/state ls=-$every T=$'\t'
+typeset -a held
+zmodload zsh/zselect
+
+# Appends a timestamped line to the log.
+#   msg: text to write
+note() {
+  print -r -- "$(date '+%F %T') $*" >> $log
+}
+
+# Pauses or resumes the descendants of pid $2 and lists them. Pausing each child before listing its own children
+# keeps a fork in between from escaping.
+#   $1: STOP or CONT
+#   $2: root pid
+kids() {
+  local c
+  for c in $(pgrep -P $2); do kill -$1 $c 2>/dev/null; print $c; kids $1 $c; done
+}
+
+# Resumes the processes of the thrash-paused heavy job $1, as listed when it was paused and as found now.
+#   $1: heavy job pid
+unthrash() {
+  kill -CONT ${=tkid[$1]} 2>/dev/null; kids CONT $1 >/dev/null
+  tjobs=(${tjobs:#$1}); unset "tkid[$1]"
+}
+
+# Resumes every process this script paused, then exits. Runs on stop or logout.
+release() {
+  (( ${#held} )) && kill -CONT $held 2>/dev/null && note "exit, resumed ${held[*]}"
+  (( ${#tjobs} )) && note "exit, resumed heavy jobs ${tjobs[*]}"
+  for j in $tjobs; do unthrash $j; done
+  held=()
+  rm -f $st/heavy.thrash
+  exit 0
+}
+trap release TERM INT HUP EXIT
+
+note "start pause<$pause% resume>=$resume% hold ${hold}s thrash>$thr/min for ${thold}s"
+# Resumes the jobs a killed earlier run left paused: each heavy.thrash line is a job pid and its paused processes.
+[[ -s $st/heavy.thrash ]] && kill -CONT $(<$st/heavy.thrash) 2>/dev/null && note "resumed jobs left paused: $(
+  cut -d' ' -f1 $st/heavy.thrash | xargs)"
+rm -f $st/heavy.thrash
+[[ -f $tsv ]] && tail -n $keep $tsv > $tsv.tmp && mv $tsv.tmp $tsv
+while true; do
+  s=($(sysctl -n kern.memorystatus_level kern.memorystatus_vm_pressure_level))
+  lvl=$s[1] prs=$s[2]
+  if (( prs >= 4 )); then (( pc += 1 )); else crit=0 pc=0; fi
+  # Drops dead pids and resumes orphans whose build driver is gone.
+  for p in $held; do
+    ppid=$(ps -o ppid= -p $p 2>/dev/null) || { held=(${held:#$p}); continue }
+    (( ppid == 1 )) && kill -CONT $p && held=(${held:#$p}) && note "resumed orphan $p"
+  done
+  if (( lvl < pause || (prs >= 4 && pc * tick >= hold) )); then
+    run=()
+    # Skips processes under MG_MIN MB: pausing one frees nothing, and Claude's hooks are short 20-40 MB Python runs
+    # (66 of 76 pauses in the week to Nov 21 were Python, and those of Nov 20 18:33-18:42 lined up with 14 hook
+    # timeouts of 20-33 s in 3 sessions, each one a stalled tool call).
+    # Reads the process state into pst, not st: zsh runs this loop in the main shell, so reading into st overwrote
+    # the state folder and left the slot and waiter columns of ram.tsv at 0 from Nov 21 06:27 to Nov 24.
+    ps -Ao pid=,stat=,rss=,comm= | while read p pst r c; do
+      [[ ${c:t} =~ $pat && $pst != T* ]] && (( r >= min * 1024 )) && run+=$p
+    done
+    run=(${(on)run})
+    # Pauses all but the oldest at once only when nearly out of RAM, else one per tick.
+    h0=${#held} n=1 lp=$SECONDS; (( lvl < pause / 2 )) && n=$(( ${#run} - 1 ))
+    while (( n-- > 0 && ${#run} > 1 )); do
+      kill -STOP $run[-1] && held+=$run[-1]
+      note "free $lvl% pressure $prs, paused $run[-1] $(ps -o comm= -p $run[-1] | xargs basename)"
+      run[-1]=()
+    done
+    # Kills the largest paused compiler once critical pressure outlasts klim seconds with nothing to pause.
+    if (( prs >= 4 && ${#run} <= 1 && ++crit * tick >= klim )); then
+      big=0 brss=0
+      for p in $held; do
+        r=($(ps -o rss=,comm= -p $p)) || continue
+        [[ ${r[2]:t} =~ $kpat ]] && (( r[1] > brss )) && big=$p brss=$r[1]
+      done
+      (( big )) && kill -KILL $big && held=(${held:#$big}) &&
+          note "critical ${crit}s, killed $big ($(( brss / 1024 )) MB)"
+      crit=0
+    fi
+    (( h0 == 0 && ${#held} )) &&
+        osascript -e "display notification \"Paused builds, RAM at $lvl% free\" with title \"memguard\"" &>/dev/null &
+  # Resumes once RAM recovers, even while macOS still reports "warn" (it lingers there after swapping).
+  # Waits 5 s after the last pause so pausing and resuming don't alternate every tick.
+  elif (( lvl >= resume && prs < 4 && SECONDS - lp >= 5 && ${#held} )); then
+    p=${${(on)held}[1]}
+    kill -CONT $p 2>/dev/null && note "free $lvl%, resumed $p"
+    held=(${held:#$p})
+  fi
+  # Thrash control (see header), every 10 s: hot and cool count the seconds swap-ins stayed above or below thr.
+  if (( SECONDS - tw >= 10 )); then
+    v=$(vm_stat | awk '/Swapins/{print $2 + 0}') dt=$(( SECONDS - tw )) tw=$SECONDS
+    if [[ $v == <-> && -n $vsi ]]; then
+      rate=$(( (v - vsi) * 60 / dt ))
+      # A resumed job reads its own pages back from swap, so swap-ins count as thrash only MG_GRACE s (300) after it.
+      if (( rate <= thr )); then (( cool += dt, hot = 0 ))
+      elif (( SECONDS >= grace )); then (( hot += dt, cool = 0 )); fi
+      for j in $tjobs; do kill -0 $j 2>/dev/null || unthrash $j; done
+      # plain heavy job pids, oldest start first: a slot's mtime is its start and its target the holder. Light jobs
+      # are left out: on Dec 4 the first version paused a 77 MB light test run beside three 8-11 GB Python jobs.
+      jb=($(stat -f '%m %Y' $st/heavy.lock(|.2|.3|.4)(N@) 2>/dev/null | sort -n | awk '!s[$2]++{print $2}'))
+      # skips slots left by a killed heavy, so the only live job is never taken for a 2nd one
+      for j in $jb; do kill -0 $j 2>/dev/null || jb=(${jb:#$j}); done
+      jr=(${jb:|tjobs})
+      if (( hot >= thold && ${#jr} > 1 )); then
+        j=$jr[-1] tk=($(kids STOP $j))
+        # keeps the critical-pressure resume from waking a process of this job
+        held=(${held:|tk}) tjobs+=$j tkid[$j]="$tk" tn=$(( ${#jr} - 1 )) hot=0
+        note "swap-ins $rate/min, paused heavy job $j (${#tk} processes), $tn left running"
+      elif (( ${#tjobs} && (${#jr} < tn || (cool >= tcalm && lvl >= tfree)) )); then
+        # the last one paused is the oldest, since each pause takes the newest job still running
+        j=$tjobs[-1]; unthrash $j
+        tn=$(( ${#jr} + 1 )) cool=0 grace=$(( SECONDS + ${MG_GRACE:-300} ))
+        note "swap-ins $rate/min, free $lvl%, resumed heavy job $j"
+      fi
+      # rewritten every 10 s, so heavy can tell a live list from one a dead memguard left
+      if (( ${#tjobs} )); then for j in $tjobs; do print -r -- "$j $tkid[$j]"; done > $st/heavy.thrash
+      else rm -f $st/heavy.thrash; fi
+    fi
+    vsi=$v
+  fi
+  # Samples the machine for later tuning. The (N) glob qualifier yields nothing instead of failing on no match.
+  if (( SECONDS - ls >= every )); then
+    ls=$SECONDS sw=$(sysctl -n vm.swapusage)
+    sw=${${sw#*used = }%%.*} q=($st/heavy.q/*(N)) ph=($st/heavy.lock(|.2|.3|.4)(N@)) lh=($st/heavy.lock.l*(N@))
+    ld=$(sysctl -n vm.loadavg | cut -d' ' -f2) ag=0 si=$(vm_stat | awk '/Swapins/{print $2 + 0}')
+    for f in $HOME/.cache/mem-gate/slots/<->(N); do kill -0 ${f:t} 2>/dev/null && (( ag++ )); done
+    if [[ $si == <-> ]]; then sr=$(( si - ${si0:-$si} )) si0=$si; else sr=; fi
+    print -r -- "$(date +%s)$T$lvl$T$prs$T$sw$T${#held}$T${#ph}$T${#lh}$T${#q}$T$ld$T$ag$T$sr$T${#tjobs}" >> $tsv
+  fi
+  zselect -t $(( tick * 100 ))
+done

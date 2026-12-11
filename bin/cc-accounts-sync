@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""
+Keeps every extra Claude Code config dir (one per account, used with CLAUDE_CONFIG_DIR) on the same setup as
+~/.claude, the main dir. Shared items (rules, settings, hooks, agents, skills, output styles, plugins, transcripts
+and memory) become symlinks into ~/.claude, so an edit in one place reaches every account. The per-account
+.claude.json keeps its own login and account fields and only receives the shared keys (MCP servers, project trust).
+Login tokens live in the macOS keychain per dir and are never read or copied.
+Usage: cc-accounts-sync [-n]   (-n prints what would change). launchd runs it every 10 min (local.cc-accounts-sync).
+Add an account dir to ACCOUNTS, run this once, then sign in with `CLAUDE_CONFIG_DIR=<dir> claude` and /login.
+An flock on ~/.claude/.accounts-sync.lock keeps 2 runs from relinking at once, and a failure on 1 account is logged
+without stopping the others.
+"""
+import fcntl, json, os, shutil, sys, time, traceback
+
+HOME = os.path.expanduser("~")
+MAIN = os.path.join(HOME, ".claude")
+ACCOUNTS = [os.path.join(HOME, d) for d in (".claude-ultra", ".claude-personal")]
+SHARED = ["CLAUDE.md", "settings.json", "settings.local.json", "hooks", "agents", "skills", "output-styles",
+  "commands", "plugins", "projects", "chrome", "keybindings.json"]
+JSON_KEYS = ["mcpServers", "theme", "editorMode", "autoUpdates", "hasCompletedOnboarding"]
+PROJ_KEYS = ["hasTrustDialogAccepted", "allowedTools", "mcpServers", "enabledMcpjsonServers",
+  "disabledMcpjsonServers"]
+DRY = "-n" in sys.argv[1:]
+STAMP = time.strftime("%Y%m%d-%H%M%S")
+
+
+def log(msg):
+    """
+    Prints 1 timestamped line, marked as a dry run when -n is given.
+    """
+    print(f"{time.strftime('%F %T')} {'[dry] ' if DRY else ''}{msg}", flush=True)
+
+
+def link_item(acct, name):
+    """
+    Points acct/name at ~/.claude/name. Moves any real file or dir already there into acct/backups/presync-<stamp>
+    first, so nothing is deleted. Skips names the main dir does not have.
+    """
+    src, dst = os.path.join(MAIN, name), os.path.join(acct, name)
+    if not os.path.exists(src):
+        return
+    if os.path.islink(dst):
+        if os.readlink(dst) == src:
+            return
+        log(f"relink {dst}")
+        if not DRY:
+            os.unlink(dst)
+    elif os.path.exists(dst):
+        bak = os.path.join(acct, "backups", f"presync-{STAMP}")
+        log(f"backup {dst} -> {bak}")
+        if not DRY:
+            os.makedirs(bak, exist_ok=True)
+            shutil.move(dst, os.path.join(bak, name))
+    log(f"link {dst} -> {src}")
+    if not DRY:
+        os.symlink(src, dst)
+
+
+def load_json(path):
+    """
+    Returns the parsed JSON at path, retrying for up to 3 s when it is caught half-written by a running Claude.
+    """
+    for i in range(4):
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except json.JSONDecodeError:
+            if i == 3:
+                raise
+            time.sleep(1)
+
+
+def sync_json(acct):
+    """
+    Copies the shared keys and per-project trust and tool settings from ~/.claude.json into acct/.claude.json.
+    Leaves login, account and usage fields alone, and writes atomically only when something changed.
+    """
+    main_f, acct_f = os.path.join(HOME, ".claude.json"), os.path.join(acct, ".claude.json")
+    main = load_json(main_f)
+    cur = load_json(acct_f) if os.path.exists(acct_f) else {}
+    new = json.loads(json.dumps(cur))
+    for k in JSON_KEYS:
+        if k in main:
+            new[k] = main[k]
+    projs = new.setdefault("projects", {})
+    for path, p in main.get("projects", {}).items():
+        dst = projs.setdefault(path, {})
+        for k in PROJ_KEYS:
+            if k in p:
+                dst[k] = p[k]
+    if new == cur:
+        return
+    log(f"update {acct_f} ({len(main.get('projects', {}))} projects)")
+    if not DRY:
+        tmp = acct_f + ".sync-tmp"
+        with open(tmp, "w") as f:
+            json.dump(new, f, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, acct_f)
+
+
+lock = open(os.path.join(MAIN, ".accounts-sync.lock"), "w")
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    log("another run holds the lock, skipping")
+    sys.exit(0)
+failed = 0
+for acct in ACCOUNTS:
+    try:
+        if not DRY:
+            os.makedirs(acct, exist_ok=True)
+        for name in SHARED:
+            link_item(acct, name)
+        sync_json(acct)
+    except Exception:
+        failed += 1
+        log(f"failed on {acct}:\n{traceback.format_exc()}")
+sys.exit(1 if failed else 0)

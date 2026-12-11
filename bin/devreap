@@ -1,0 +1,40 @@
+#!/bin/zsh
+# Stops dev servers (next dev, vite and similar) that have used almost no CPU for DR_IDLE minutes (default 30).
+# Sessions leave them running at 0.4-0.7 GB each on this 16 GB Mac, and a stray `next dev` blocks the next one in
+# the same folder. Runs every 5 min as the LaunchAgent local.devreap. Log: ~/dev/logs/devreap.log.
+#   devreap        records CPU use and stops servers idle for DR_IDLE minutes
+#   devreap -n     lists each server with its idle minutes, stops nothing
+#   devreap -a     stops every dev server now
+# A server is 1 root process whose command matches DR_PAT plus all its descendants. It counts as busy when their
+# summed CPU time grew by DR_CPU seconds (default 2) since the last run, so one serving a browser tab or a test run
+# is left alone. Production servers (`next start`) and code-server never match.
+# State (~/.claude/state/devreap.tsv): root pid, CPU seconds at the last run, epoch when it went idle.
+idle=${DR_IDLE:-30} cpu=${DR_CPU:-2} S=${DR_STATE:-$HOME/.claude/state/devreap.tsv} log=${DR_LOG:-$HOME/dev/logs/devreap.log}
+pat=${DR_PAT:-'^([^ ]*/disclaimer -- )?([^ ]*/)?(node ([^ ]*/)?)?((npm|pnpm|yarn|bun)( --prefix [^ ]+)? (run )?(dev|start:dev)|(next|nuxt|astro|remix) dev|vite|webpack serve|webpack-dev-server|react-scripts start|nodemon)( |$)'}
+now=$(date +%s)
+typeset -A par cmd sec kids last since
+ps -axo pid=,ppid=,time=,command= | while read p pp t c; do
+  # converts [dd-][hh:]mm:ss.cc to whole seconds
+  d=0; [[ $t == *-* ]] && d=${t%%-*} t=${t#*-}
+  f=(${(s.:.)${t%.*}}); s=0; for x in $f; do s=$(( s * 60 + 10#$x )); done
+  par[$p]=$pp cmd[$p]=$c sec[$p]=$(( d * 86400 + s )) kids[$pp]+=" $p"
+done
+[[ -r $S ]] && while read p c0 t0; do last[$p]=$c0 since[$p]=$t0; done < $S
+: > $S.new
+for p in ${(k)cmd}; do
+  [[ $cmd[$p] =~ $pat && ! $cmd[$par[$p]] =~ $pat ]] || continue
+  # walks the tree below the root, summing CPU seconds
+  tree=($p) tot=0 i=1
+  while (( i <= $#tree )); do tot=$(( tot + sec[$tree[i]] )); tree+=(${=kids[$tree[i]]}); (( i++ )); done
+  t0=${since[$p]:-$now}; (( tot - ${last[$p]:-0} >= cpu )) && t0=$now
+  m=$(( (now - t0) / 60 ))
+  if [[ $1 == -n ]]; then
+    print "$p idle ${m}m cpu ${tot}s: ${cmd[$p][1,90]}"
+  elif [[ $1 == -a ]] || (( m >= idle )); then
+    kill $tree 2>/dev/null
+    print -r -- "$(date '+%F %T') stopped $p (+$(( $#tree - 1 )) children) idle ${m}m: ${cmd[$p][1,120]}" | tee -a $log
+    continue
+  fi
+  print "$p $tot $t0" >> $S.new
+done
+[[ $1 == -n ]] && rm -f $S.new || mv $S.new $S

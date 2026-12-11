@@ -1,0 +1,16 @@
+#!/bin/zsh
+# kandev-backup - takes a consistent copy of kandev's SQLite database (tasks, automations, secrets) and its master.key,
+# which decrypts the stored secrets, into ~/dev/backups/kandev/<date>/, checks the copy, and keeps the last 14 days.
+# Uses sqlite3's online .backup, which is safe while kandev runs in WAL mode. launchd runs it daily at 03:40
+# (local.kandev-backup), logging to ~/dev/logs/kandev-backup.log. Restore: stop kandev, copy kandev.db and master.key
+# back into ~/.kandev/data, remove the old -wal and -shm files, start kandev.
+#   kandev-backup        backs up, verifies and prunes
+setopt err_exit
+src=~/.kandev/data dst=~/dev/backups/kandev/$(date +%F)
+mkdir -p $dst; chmod 700 ~/dev/backups/kandev $dst
+/usr/bin/sqlite3 $src/kandev.db ".backup '$dst/kandev.db'"
+cp $src/master.key $dst/master.key; chmod 600 $dst/kandev.db $dst/master.key
+ok=$(/usr/bin/sqlite3 $dst/kandev.db 'pragma integrity_check')
+[[ $ok == ok ]] || { print -u2 "# $(date -Iseconds) integrity check failed: $ok"; exit 1 }
+print "# $(date -Iseconds) backed up to $dst ($(du -sh $dst | cut -f1))"
+for d in ~/dev/backups/kandev/*(N/On[15,-1]); do rm -rf $d; print "# pruned $d"; done

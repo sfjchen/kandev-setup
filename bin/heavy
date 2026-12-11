@@ -1,0 +1,148 @@
+#!/bin/sh
+# Runs heavy jobs (build, transcription, test suite) across all sessions on this 16 GB Mac, first come first served.
+# Usage: heavy [-x|-l] <cmd> [args...], run in the background since it may wait. Nested calls run directly.
+#        heavy -s [words]   shows the queue and an estimated start time (see heavyq)
+#   plain  up to 4 at a time: the 2nd needs HEAVY_FREE % of RAM free (default 30), the 3rd HEAVY_FREE3 (default 45),
+#          the 4th HEAVY_FREE4 (default 55). For builds (with their own -j cap) and test suites. With 3 slots, plain
+#          jobs waited 112 min behind 3 running ones on Nov 24 20:50 - Nov 25 04:30, 38 of them at 40-80% free (16 at
+#          55%+) with no critical pressure and nothing paused. The 45% gate stays: the 153 min it held a 3rd job back
+#          were at 35% free with 6.6-9.1 GB in swap (148 of them under 40% free).
+#   -l     light lane, 3 at a time beside the others: the 1st while HEAVY_FREE_L % is free (default 20), the 2nd
+#          HEAVY_FREE_L2 (default 30), the 3rd HEAVY_FREE_L3 (default 40). For jobs under about 1.5 GB and 5 minutes:
+#          a typecheck, unit tests, 1 browser suite. It never waits behind a plain job. With 1 light slot, 4 light jobs
+#          of 0-4 min each waited 7-11 min on Nov 21 05:45 while 30%+ of RAM was free and memguard had nothing to
+#          pause. When all 3 are taken and no plain or `-x` job is waiting, a light job borrows a free plain slot under
+#          the plain gates: 12 of the 13 light waits over 30 s up to Nov 21 had fewer than 2 plain jobs running.
+#          A light job whose past runs usually took over HEAVY_LONG seconds (default 300, per `heavyq -u`) queues
+#          as plain: on Nov 30 07:19, 3 `heavy -l` scoring runs whose own past runs took 14-130 min filled the light
+#          lane beside 2 plain ones and pushed swap from 4.2 to 21.3 GB within the hour, with 8 min of critical
+#          pressure and 104 memguard pauses. Over Nov 20-30 this rule would have moved 44 of 1580 light jobs, 28 of
+#          which ran over 5 minutes. A job with no history stays light, so 32 of the 60 long light jobs would not.
+#   -x     runs alone, only for jobs a neighbor would spoil: benchmarks, timed test runs and transcription. A
+#          40-minute `-x` rebuild held a 4-minute test suite in the queue on Nov 20 with 40% of RAM free.
+# Each job that took a plain slot in the last 60 s counts as HEAVY_RAMP % (default 10) less free RAM for both lanes,
+# since free RAM shows a job only once it has loaded: those 5 jobs all started at 59% free on Nov 30 07:19, and 1
+# minute later 34% was free with 1.3 GB more in swap. Over Nov 20-30 this would have held 13 of 1964 jobs back by up
+# to 60 s each. Light starts are left out: light jobs are small, and counting them would have held 41.
+# A plain job beside another also waits while memguard holds a heavy job back for thrashing (heavy.thrash) or its
+# last ram.tsv sample (under 150 s old) shows more than HEAVY_SWAPIN (default 100000) pages a minute read back from
+# swap: free RAM sat at 32-35% with 2-3 scoring jobs running on Dec 3-4, so the free gates let them in, while swap-ins
+# ran at a median 330-370k a minute (about 5 GB of 16 KB pages) against 24 with no plain job and 929 with 1 (p90
+# 59k), and the Mac lagged. A job started into thrashing would only load its memory and get paused.
+# memguard is the safety net under these gates: it pauses compilers and Python when RAM runs out, then resumes them.
+# Each slot is a symlink (heavy.lock, .2, .3, .4 and the light lane's .l, .l2 and .l3) whose target is the holder's
+# pid: `ln -s` creates it atomically or fails. A `-x` job holds all 7.
+# Each waiter queues a ticket file (<arrival second>.<pid>, holding its class) in heavy.q, and only the oldest live
+# ticket of its lane may take a slot, so a batch that calls heavy in a loop cannot starve the others (3 jobs waited
+# 25-45 min behind one batch on Nov 20) and a waiting `-x` job is never passed by later ones. A pid only counts as
+# live while it is still a heavy process, so a stale slot or ticket left by a crash or reboot never blocks the queue.
+# Every finished job appends its wait and run time to heavy.tsv, which heavyq uses to estimate how long jobs take.
+# Every job gets GOMEMLIMIT (default 6GiB, a soft cap on each Go process's heap) unless it sets its own: a golangci-lint
+# run grew to 9.3 GB on Nov 20 and pushed 7.5 GB into swap, and memguard cannot help with 1 large process.
+# Every job runs at nice HEAVY_NICE (default 5) or its own higher value, so the desktop app and the window server win
+# the CPU when they need it: with load at 20-45 on 10 cores on Nov 21, adding a task in the app froze the Mac for about
+# 3 s. A niced job loses nothing while the CPU has room.
+# Replace this file with `mv`, never in place: a running sh reads its script by offset as it goes.
+C=h
+while :; do
+  case "$1" in
+    -x) C=x; shift;;
+    -l) C=l; shift;;
+    # `heavy -l -s` asks about the light lane the same way `heavy -s -l` does (it used to run `-s` as the job)
+    -s) shift; [ $C = h ] || set -- -$C "$@"; exec "$(dirname "$0")/heavyq" "$@";;
+    *) break;;
+  esac
+done
+export GOMEMLIMIT="${GOMEMLIMIT:-6GiB}"
+[ -n "$HEAVY_HELD" ] && exec "$@"
+[ $C = l ] && u=$("$(dirname "$0")/heavyq" -u "$@") && [ -n "$u" ] && [ "$u" -gt "${HEAVY_LONG:-300}" ] &&
+  { C=h; echo "heavy: past runs of this job usually took ${u}s, so it queues as plain, not light" >&2; }
+S=${HEAVY_STATE:-$HOME/.claude/state}; L=$S/heavy.lock; Q=$S/heavy.q; mkdir -p "$Q"
+T=$Q/$(date +%s).$$; echo $C > "$T"; H=; t0=$(date +%s)
+trap 'rm -f "$T" $H' EXIT
+trap 'exit 143' INT TERM HUP
+
+# tells whether pid $1 is still a running heavy process
+live() { ps -o args= -p "$1" 2>/dev/null | grep -q '[h]eavy'; }
+
+# removes slot $1 when its holder is gone, then tells whether it is still held
+held() {
+  p=$(readlink "$1" 2>/dev/null); [ -n "$p" ] && ! live "$p" && rm -f "$1"
+  [ -L "$1" ]
+}
+
+# counts the held slots among $@
+nheld() {
+  k=0
+  for l in "$@"; do held "$l" && k=$((k + 1)); done
+  echo $k
+}
+
+# takes the first free slot among $@ for this job
+take() {
+  for l in "$@"; do ln -s $$ "$l" 2>/dev/null && { H=$l; return; }; done
+  return 1
+}
+
+# tells whether this job is the oldest waiter of its lane: the light lane ignores plain jobs and the others ignore
+# light ones, while a waiting -x job counts in both, so nothing passes it
+first() {
+  for t in $(ls "$Q" | sort -t. -k1,1n -k2,2n); do
+    c=$(cat "$Q/$t" 2>/dev/null)
+    case "$C$c" in lh|hl|xl) continue;; esac
+    [ "$t" = "${T##*/}" ]; return
+  done
+  return 1
+}
+
+until
+  for t in "$Q"/*; do live "${t##*.}" || rm -f "$t"; done
+  first && {
+    # only the head of a lane clears stale slots and takes one, so 2 waiters can never both remove and retake it
+    # by full path: under ljob's PATH (no /usr/sbin) this read 0, so a `heavy -l` inside an ljob never started and,
+    # as the oldest ticket, held 8 light jobs behind it on Nov 21
+    f=$(/usr/sbin/sysctl -n kern.memorystatus_level 2>/dev/null || echo 0); now=$(date +%s)
+    for l in "$L" "$L.2" "$L.3" "$L.4"; do
+      m=$(stat -f %m "$l" 2>/dev/null) && [ $((now - m)) -lt 60 ] && f=$((f - ${HEAVY_RAMP:-10}))
+    done
+    n=$(nheld "$L" "$L.2" "$L.3" "$L.4")
+    # counts the plain lane as full beside a running job while the Mac is thrashing swap
+    # memguard rewrites heavy.thrash every 10 s, so an older one is left by a dead memguard and counts for nothing
+    [ $n -ge 1 ] && { { [ -s "$S/heavy.thrash" ] && [ $((now - $(stat -f %m "$S/heavy.thrash"))) -lt 60 ]; } ||
+      tail -1 "$S/ram.tsv" 2>/dev/null |
+        awk -F'\t' -v now=$now -v g=${HEAVY_SWAPIN:-100000} '!(now - $1 < 150 && $11 + 0 > g) {exit 1}'; } && n=9
+    # tells whether the plain gates let 1 more job in beside $n plain slots
+    roomy=$([ $n = 0 ] || { [ $n = 1 ] && [ "$f" -ge "${HEAVY_FREE:-30}" ]; } ||
+      { [ $n = 2 ] && [ "$f" -ge "${HEAVY_FREE3:-45}" ]; } || { [ $n = 3 ] && [ "$f" -ge "${HEAVY_FREE4:-55}" ]; } &&
+      echo 1)
+    if [ $C = l ]; then
+      k=$(nheld "$L.l" "$L.l2" "$L.l3")
+      case $k in 0) g=${HEAVY_FREE_L:-20};; 1) g=${HEAVY_FREE_L2:-30};; *) g=${HEAVY_FREE_L3:-40};; esac
+      if [ $k -lt 3 ]; then
+        [ "$f" -ge "$g" ] && take "$L.l" "$L.l2" "$L.l3"
+      elif [ -n "$roomy" ] && ! grep -qx '[hx]' "$Q"/* 2>/dev/null; then
+        take "$L" "$L.2" "$L.3" "$L.4"
+      fi
+    elif [ $C = x ]; then
+      a="$L $L.2 $L.3 $L.4 $L.l $L.l2 $L.l3"
+      # takes every slot or none: a partial set is released so the next poll starts clean
+      [ $(nheld $a) = 0 ] && for l in $a; do ln -s $$ "$l" 2>/dev/null && H="$H $l" || { rm -f $H; H=; break; }; done
+    else
+      [ -n "$roomy" ] && take "$L" "$L.2" "$L.3" "$L.4"
+    fi
+    [ -n "$H" ]
+  }
+do
+  # reports once per change of holders or queue position, not every poll
+  m="heavy: waiting, $(ls "$Q" | wc -l | tr -d ' ') in queue, slots held by pid $(
+    echo $(readlink "$L" "$L.2" "$L.3" "$L.4" "$L.l" "$L.l2" "$L.l3" 2>/dev/null | sort -u) | grep . || echo none
+    ) (heavy -s for an estimate)"
+  [ "$m" = "$M" ] || echo "$m" >&2; M=$m
+  sleep 2
+done
+rm -f "$T"; t1=$(date +%s)
+ni=$(ps -o nice= -p $$ | tr -d ' '); g=${HEAVY_NICE:-5}
+HEAVY_HELD=1 nice -n $((ni < g ? g - ni : 0)) "$@"; rc=$?
+# records the job for later estimates: end time, class, seconds waited, seconds run, exit code, command
+printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" $C $((t1 - t0)) $(($(date +%s) - t1)) $rc "$*" >> "$S/heavy.tsv"
+exit $rc

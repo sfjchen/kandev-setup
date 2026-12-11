@@ -1,0 +1,50 @@
+#!/bin/zsh
+# chrome-task - runs browser work in headless Claude Code with Claude in Chrome attached. kandev's own agent sessions
+# get no Chrome tools and lose background jobs when their turn ends, so scheduled browser tasks run from launchd
+# through this script and post their report to kandev's Review column.
+#   chrome-task [--on YYYY-MM-DD] [--post "<title>"] <task id> [cwd]
+#       prompt = body of ~/.claude/scheduled-tasks/<task id>/SKILL.md, run in cwd (default ~). --on skips every other
+#       day (one-time launchd jobs repeat yearly). --post creates a kandev task in Review holding the report.
+#   chrome-task -p "<prompt>" [cwd]     any browser steps, e.g. from a kandev session (log name: adhoc)
+# Runs on the account the Chrome extension is signed in to (CHROME_CLAUDE_DIR, default ~/.claude-ultra = sp until 2026-12-31).
+# With several browsers on the account, it selects this Mac's Chrome by the extension device id in
+# ~/.config/chrome-task/device (from list_connected_browsers), since headless runs can't answer the picker.
+# Prints Claude's final reply. Exit 124 after 40 min. Log: ~/dev/logs/chrome-task-<task id>.log
+[[ -f ~/.config/kandev-setup/env ]] && source ~/.config/kandev-setup/env
+on= post=
+while [[ $1 == --on || $1 == --post ]]; do
+  [[ $1 == --on ]] && on=$2 || post=$2
+  shift 2
+done
+[[ -n $on && $(date +%F) != $on ]] && exit 0
+if [[ $1 == -p ]]; then
+  id=adhoc; prompt=$2; dir=${3:-$HOME}
+else
+  id=$1; dir=${2:-$HOME}
+  f=~/.claude/scheduled-tasks/$id/SKILL.md
+  [[ -f $f ]] || { print -u2 "no prompt at $f"; exit 2 }
+  prompt=$(awk 'BEGIN{n=0} /^---$/ && n<2 {n++; next} n>=2' $f)
+fi
+cd $dir || exit 2
+dev=~/.config/chrome-task/device
+[[ -s $dev ]] && prompt="The operator preselected this Mac's browser - if list or tool output asks to pick one, call"\
+" select_browser with deviceId $(<$dev) without asking."$'\n\n'$prompt
+log=~/dev/logs/chrome-task-$id.log
+out=$(mktemp)
+print "== $(date '+%F %T') $id" >> $log
+CLAUDE_CONFIG_DIR=${CHROME_CLAUDE_DIR:-$HOME/.claude-ultra} timeout 2400 ~/.local/bin/claude -p \
+    --chrome --permission-mode bypassPermissions "$prompt" </dev/null 2>>$log > $out
+rc=$?
+cat $out | tee -a $log
+if [[ -n $post ]]; then
+  # posts the report (or the failure and log tail) as a kandev task parked in Review, so it shows on the Now screen
+  [[ $rc -eq 0 ]] && body=$(<$out) || body="chrome-task failed (exit $rc). Last log lines:"$'\n'"$(tail -30 $log)"
+  python3 -c 'import json,os,sys;print(json.dumps({"workspace_id":os.environ["KANDEV_WORKSPACE_ID"],
+    "workflow_id":os.environ["KANDEV_WORKFLOW_ID"],"workflow_step_id":os.environ["KANDEV_REVIEW_STEP_ID"],
+    "title":sys.argv[1],"description":sys.argv[2],"state":"REVIEW","start_agent":False}))' \
+    "$post $(date '+%-m/%-d %-I:%M%p')" "$body" |
+    curl -s -o /dev/null -w "kandev post %{http_code}\n" -X POST http://127.0.0.1:38429/api/v1/tasks \
+      -H 'Content-Type: application/json' --data-binary @- >> $log
+fi
+rm -f $out
+exit $rc

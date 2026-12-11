@@ -1,0 +1,73 @@
+#!/bin/zsh
+# Runs on the worker Mac every minute (launchd local.main-watch) and logs whether the main Mac answers over Tailscale
+# and whether the worker itself is online, to ~/dev/logs/main-reach.tsv (epoch, main 1/0, own internet 1/0). When the
+# main Mac has been unreachable for MAIN_WATCH_MIN minutes (default 10) while the worker is online, it pushes 1 alert
+# to my phone (push-phone, which works with kandev down) listing the jobs still running on the worker, and 1 more when
+# the main Mac is back. A failed probe while the worker is offline says nothing about the main Mac, so it never alerts.
+# The log answers how often and how long the main Mac drops, which decides whether jobs should move to the worker
+# on their own (2 weeks of data from 2026-12-07).
+#   main-watch            takes 1 sample (what launchd runs)
+#   main-watch -r [days]  reports the main Mac's outages over the last days (default 14)
+#   main-watch -I         installs or reloads the launchd job on this Mac
+L=~/dev/logs/main-reach.tsv S=~/.config/main-watch/state MAIN=${MAIN_WATCH_HOST:-main-mac} M=${MAIN_WATCH_MIN:-10}
+TS=/usr/local/bin/tailscale; [[ -x $TS ]] || TS=tailscale
+
+if [[ $1 == -I ]]; then
+  P=~/Library/LaunchAgents/local.main-watch.plist
+  cat > $P <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.main-watch</string>
+  <key>ProgramArguments</key><array><string>${0:A}</string></array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key>
+    <string>$HOME/dev/scripts:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardErrorPath</key><string>$HOME/dev/logs/main-watch.err</string>
+</dict></plist>
+EOF
+  launchctl bootout gui/$UID/local.main-watch 2>/dev/null; launchctl bootstrap gui/$UID $P && print "main-watch: loaded"
+  exit $?
+fi
+
+if [[ $1 == -r ]]; then
+  # an outage is a run of samples with the main Mac down and the worker online; a gap over 3 min between samples
+  # (worker off or asleep) ends the run, since nothing is known for that stretch
+  awk -v since=$(( $(date +%s) - ${2:-14} * 86400 )) -F'\t' '
+    function close_run() {
+      if (st) { n++; d = (last - st) / 60 + 1; tot += d; if (d > mx) mx = d; lst = lst sprintf("%d %.0f\n", st, d) }
+      st = 0
+    }
+    $1 < since { next }
+    { if (prev && $1 - prev > 180) close_run(); s++; if (!$3) off++
+      if (!$2 && $3) { if (!st) st = $1; last = $1 } else close_run(); prev = $1 }
+    END { close_run(); printf "%d samples, %d main Mac outages, %.0f min in all, longest %.0f min, " \
+        "worker offline %d min\n%s", s, n, tot, mx, off, lst }' $L |
+    while read -r a b; do
+      [[ $a == <1000000000-> && $b == <-> ]] && print "$(date -r $a '+%m-%d %H:%M') $b min" || print -r -- "$a $b"
+    done
+  exit 0
+fi
+
+# takes 1 sample: probes both, logs them, then steps the alert state (down since, alerted) kept in $S
+# --until-direct=false counts a pong through a Tailscale relay as up: the default exits 1 whenever no direct path
+# forms, which logged 219 min of false outage on 2026-12-07 while both Macs talked through the sfo relay
+$TS ping --until-direct=false -c 1 --timeout 5s $MAIN &>/dev/null; up=$(( ! $? ))
+curl -s --max-time 5 http://captive.apple.com/hotspot-detect.html | grep -q Success; net=$(( ! $? ))
+now=$(date +%s); mkdir -p ${L:h} ${S:h}; print "$now\t$up\t$net" >> $L
+st=($(cat $S 2>/dev/null)); since=${st[1]:-0} sent=${st[2]:-0}
+if (( up )); then
+  (( sent )) && push-phone "Main Mac back" "Reachable again after $(( (now - since) / 60 )) min."
+  rm -f $S
+elif (( net )); then
+  (( since )) || since=$now
+  if (( ! sent && now - since >= M * 60 )); then
+    jobs=$(ljob -s | awk '$2 == "running" {print $1}' | paste -sd, -)
+    msg="No answer for $(( (now - since) / 60 )) min. Still running on $(hostname -s): ${jobs:-no ljob jobs}."
+    # tapping the alert opens the worker's standby kandev, the one that still works
+    push-phone -p 4 -u "https://$(hostname -s).your-tailnet.ts.net" "Main Mac unreachable" \
+        "$msg Tap to open Kandev worker." && sent=1
+  fi
+  print "$since $sent" > $S
+fi

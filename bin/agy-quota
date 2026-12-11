@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""
+agy-quota - the 1 shared guard that holds Antigravity (agy) at 95% of its weekly quota, so queued or automated work
+never spends the whole week. 95% counts as the full quota: "out of quota" and "quota left" for
+agy mean usage against that cap, and reset-time "fill unused quota" work stops there too.
+Every agy start goes through it: ~/.local/bin/agy is the shim agy-shim (installed by -I), which asks this guard before
+any call that spends quota and execs the real binary at ~/.local/libexec/agy/agy, then a watchdog stops the running
+agy (kandev ACP sessions and long codex-do turns included) once usage reaches the cap. codex-ask/codex-do,
+worker-quota, cap-eval, sub-ping and kandev's Antigravity profiles (main Mac and
+worker1) all reach agy through that shim.
+Usage comes from `agy -p /usage --output-format json` (free), cached 60 s in ~/.cache/agy-quota/usage.json.
+  agy-quota       prints 1 line and exits 0 under the cap, 3 at or over it, 1 when usage can't be read
+  agy-quota -q    the same, silent
+  agy-quota -j    prints the numbers as JSON (worker-quota reads this)
+  agy-quota -- <cmd> [args]   runs cmd only under the cap, else exits like agy-quota (kandev's Antigravity profiles
+                  have the command_prefix "mem-gate -- ~/dev/scripts/agy-quota -- npx-direct --", whatever agy binary
+                  kandev launches)
+  agy-quota -I    installs or repairs the shim (agy's self-update may put its binary back at ~/.local/bin/agy);
+                  sub-ping runs it every 20 min here, cron every 30 min on worker1
+Settings: AGY_QUOTA_CAP (default 95, used %). Dry runs force the used % with AGY_QUOTA_FORCE=95 or, for every
+process on the host (kandev, launchd), a number in ~/.cache/agy-quota/force. Refusals and stops log to
+~/dev/logs/agy-quota.log.
+"""
+import calendar, json, os, shutil, subprocess, sys, time
+
+H = os.path.expanduser
+CAP = float(os.environ.get("AGY_QUOTA_CAP", 95))
+C = H("~/.cache/agy-quota")
+BIN, REAL, SHIM = H("~/.local/bin/agy"), H("~/.local/libexec/agy/agy"), H("~/dev/scripts/agy-shim")
+
+
+def stamp(s):
+    """
+    Converts agy's UTC reset time to an epoch, or None when the bucket has none.
+    """
+    return calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ")) if s else None
+
+
+def usage():
+    """
+    Returns agy's Gemini buckets by id, from the 60 s cache or a fresh free /usage call to the real binary.
+    """
+    f = f"{C}/usage.json"
+    if os.path.exists(f) and time.time() - os.path.getmtime(f) < 60:
+        return json.load(open(f))
+    real = REAL if os.access(REAL, os.X_OK) else BIN
+    out = subprocess.run([real, "-p", "/usage", "--output-format", "json"], capture_output=True, text=True,
+                         timeout=90, stdin=subprocess.DEVNULL, cwd=os.environ.get("TMPDIR", "/tmp")).stdout
+    b = {x["id"]: x for g in json.loads(out)["command"]["data"]["groups"] for x in g["buckets"]}
+    os.makedirs(C, exist_ok=True)
+    with open(f + ".tmp", "w") as fh:
+        json.dump(b, fh)
+    os.replace(f + ".tmp", f)
+    return b
+
+
+def state():
+    """
+    Returns the weekly use against the cap and the 5-hour window, with the used % forced for dry runs.
+    """
+    b = usage()
+    w, h = b["gemini-weekly"], b["gemini-5h"]
+    used = 100 - w["remaining_fraction"] * 100
+    force = os.environ.get("AGY_QUOTA_FORCE") or (open(f"{C}/force").read().strip()
+                                                  if os.path.exists(f"{C}/force") else "")
+    if force:
+        used = float(force)
+    return {"used": round(used, 1), "cap": CAP, "left": round(max(0.0, CAP - used) / CAP * 100, 1),
+            "ok": used < CAP, "forced": bool(force), "week_reset": stamp(w.get("reset_time")),
+            "h5_left": round(h["remaining_fraction"] * 100, 1), "h5_reset": stamp(h.get("reset_time")),
+            "h5_disabled": bool(h.get("disabled"))}
+
+
+def install():
+    """
+    Moves a real agy binary found at ~/.local/bin/agy to ~/.local/libexec/agy and puts a copy of the shim in its
+    place. A copy, not a symlink, so a self-update writing through the path can't overwrite the scripts repo.
+    """
+    if os.path.islink(BIN):
+        os.unlink(BIN)
+    if os.path.isfile(BIN) and open(BIN, "rb").read(4) in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+        os.makedirs(os.path.dirname(REAL), exist_ok=True)
+        os.replace(BIN, REAL)
+        print(f"agy-quota: moved the agy binary to {REAL}")
+    if not os.path.isfile(BIN) or open(BIN, "rb").read() != open(SHIM, "rb").read():
+        shutil.copy(SHIM, BIN + ".tmp")
+        os.chmod(BIN + ".tmp", 0o755)
+        os.replace(BIN + ".tmp", BIN)
+        print(f"agy-quota: installed the shim at {BIN}")
+    if not os.access(REAL, os.X_OK):
+        sys.exit(f"agy-quota: no real agy binary at {REAL}")
+
+
+a = sys.argv[1] if len(sys.argv) > 1 else ""
+if a == "-I":
+    install()
+    sys.exit(0)
+try:
+    s = state()
+except Exception as e:
+    if a != "-q":
+        print(f"agy-quota: can't read Antigravity usage ({e}), refused", file=sys.stderr)
+    sys.exit(1)
+if a == "-j":
+    print(json.dumps(s))
+    sys.exit(0)
+rs = time.strftime("%a %-I:%M %p", time.localtime(s["week_reset"])) if s["week_reset"] else "unknown"
+line = (f"Antigravity week {s['used']:.0f}% used, cap {CAP:.0f}%: " +
+        (f"{s['left']:.0f}% of the capped week left" if s["ok"] else f"held until the weekly reset {rs}") +
+        (" (forced)" if s["forced"] else ""))
+if a == "--" and s["ok"] and len(sys.argv) > 2:
+    os.execvp(sys.argv[2], sys.argv[2:])
+if a == "--":
+    with open(H("~/dev/logs/agy-quota.log"), "a") as fh:
+        fh.write(f"{time.strftime('%F %T')} refused {' '.join(sys.argv[2:])[:120]}: {line}\n")
+    print(f"agy: quota exceeded, usage limit held by agy-quota (RESOURCE_EXHAUSTED) - {line}", file=sys.stderr)
+elif a != "-q":
+    print(line)
+sys.exit(0 if s["ok"] else 3)

@@ -1,0 +1,153 @@
+#!/bin/zsh
+# Sets up an always-on worker Mac (any spare Mac) from the main Mac over SSH.
+# The worker must already have: the same short username as here (since hooks and settings use absolute home
+# paths), Remote Login on, and be reachable as <host> (LAN name like worker.local
+# before Tailscale, the Tailscale name after). Every step is idempotent, so rerunning it is safe.
+# Usage: worker-setup <host> [step ...]   steps: key base tools tailscale config kandev check (default: all in order)
+# Steps that need you: `key` asks the worker's password once, `base` and `tailscale` ask sudo once,
+# `tailscale` prints a login URL to open, `config` needs a fine-grained GitHub token in the Keychain item
+# worker-gh-token. Agent logins (claude, codex, agy) stay manual, see `check`.
+set -euo pipefail
+
+H=${1:?usage: worker-setup <host> [step ...]}; shift
+STEPS=($@); (( $#STEPS )) || STEPS=(key base tools tailscale config kandev check)
+TSNAME=${WORKER_TS_NAME:-worker1}
+
+# Runs a remote shell script from stdin on the worker with a login shell, so brew and ~/.local/bin are on PATH.
+rsh() { ssh -o ConnectTimeout=10 "$H" 'zsh -l -s'; }
+
+# Runs a remote script that needs sudo, on a TTY so the password prompt reaches you.
+rsudo() { ssh -t -o ConnectTimeout=10 "$H" "zsh -l -c $(printf %q "$1")"; }
+
+for s in $STEPS; do
+  print -P "%B== $s ==%b"
+  case $s in
+    key)
+      # copies this Mac's key so later steps, kandev and the Claude desktop app log in without a password
+      ssh -o BatchMode=yes -o ConnectTimeout=5 "$H" true 2>/dev/null || ssh-copy-id -i ~/.ssh/id_ed25519.pub "$H" ;;
+    base)
+      # keeps the worker awake and reachable, restarts it after a power loss, stops macOS updates from installing (and
+      # rebooting into a FileVault lock) on their own, turns off Spotlight indexing, allows only key logins over SSH,
+      # and installs Homebrew (its installer needs the sudo ticket this step takes first)
+      rsudo 'sudo -v && set -e
+        sudo pmset -a sleep 0 disksleep 0 displaysleep 10 powernap 0 tcpkeepalive 1 womp 1
+        sudo pmset -a disablesleep 1 autorestart 1
+        sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false
+        sudo mdutil -a -i off >/dev/null
+        printf "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMaxSessions 30\nAllowTcpForwarding yes\n" |
+          sudo tee /etc/ssh/sshd_config.d/100-worker.conf >/dev/null
+        xcode-select -p >/dev/null 2>&1 || echo "Command Line Tools come with Homebrew below"
+        [ -x /opt/homebrew/bin/brew ] || NONINTERACTIVE=1 /bin/bash -c \
+          "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+        grep -q "brew shellenv" ~/.zprofile 2>/dev/null ||
+            echo "eval \"\$(/opt/homebrew/bin/brew shellenv)\"" >> ~/.zprofile
+        pmset -g | grep -E "SleepDisabled| sleep "' ;;
+    tools)
+      # installs the CLIs agents and kandev need; agy has no package, so its binary is copied from this Mac
+      rsh <<'EOF'
+set -e
+grep -q 'dev/scripts' ~/.zprofile 2>/dev/null ||
+  echo 'export PATH="$HOME/dev/scripts:$HOME/.local/bin:$PATH"' >> ~/.zprofile
+brew install -q git gh tmux mosh node python@3.13 uv jq ripgrep gitleaks coreutils
+brew install -q --cask codex
+command -v claude >/dev/null || curl -fsSL https://claude.ai/install.sh | bash
+mkdir -p ~/.local/bin ~/dev/logs ~/.codex
+# SSH sessions cannot read the login keychain, so a password-less agents keychain becomes the default one (FileVault
+# guards it) and every zsh, plain `ssh host cmd` included, unlocks it from ~/.zshenv; Claude and Antigravity then
+# keep logins made on the worker there
+[ -f ~/Library/Keychains/agents.keychain-db ] || security create-keychain -p "" agents.keychain
+security unlock-keychain -p "" agents.keychain && security set-keychain-settings agents.keychain
+security list-keychains -d user -s agents.keychain login.keychain && security default-keychain -d user -s agents.keychain
+sed -i '' '/agents.keychain/d' ~/.zprofile 2>/dev/null
+grep -q agents.keychain ~/.zshenv 2>/dev/null ||
+  echo 'security unlock-keychain -p "" agents.keychain 2>/dev/null' >> ~/.zshenv
+grep -q cli_auth_credentials_store ~/.codex/config.toml 2>/dev/null ||
+  echo 'cli_auth_credentials_store = "file"' >> ~/.codex/config.toml
+EOF
+      # copies the real binary, then installs the agy-quota shim (95% weekly cap) in front of it
+      ssh "$H" 'mkdir -p ~/.local/libexec/agy' && scp -q ~/.local/libexec/agy/agy "$H:.local/libexec/agy/agy"
+      # kandev's SSH executor looks only for the standalone agy_acp_server.par on remote hosts, so this shim runs
+      # the CLI's ACP mode under that name (per-session workers give it the HTTP MCP kandev injects)
+      rsh <<<'printf "%s\n" "#!/bin/zsh" "exec ~/.local/bin/agy acp --process-per-session \"\$@\"" \
+        > ~/.local/bin/agy_acp_server.par && chmod +x ~/.local/bin/agy_acp_server.par'
+      rsh <<<'[ -x ~/dev/scripts/agy-quota ] && ~/dev/scripts/agy-quota -I'
+      rsh <<<'for c in git gh tmux node codex claude agy agy_acp_server.par; do
+        printf "%-6s %s\n" $c "$(command -v $c || echo MISSING)"; done' ;;
+    tailscale)
+      # runs the open-source tailscaled as a boot daemon, so the worker joins the tailnet before anyone logs in
+      rsudo "sudo -v && set -e
+        brew list tailscale >/dev/null 2>&1 || brew install -q tailscale
+        pgrep -x tailscaled >/dev/null || sudo \$(brew --prefix)/bin/tailscaled install-system-daemon
+        sleep 3; sudo tailscale up --hostname=$TSNAME --accept-dns=true
+        tailscale status | head -5"
+      print "Then in the Tailscale admin console: Machines -> $TSNAME -> ... -> Disable key expiry." ;;
+    config)
+      # logs the worker into GitHub with its own fine-grained token (Keychain item worker-gh-token), never this
+      # Mac's full login, copies the git identity, clones the rules and scripts repos and copies the local mods
+      # that settings.json points at; gh keeps the token in a file, since the keychain is locked over SSH. Links
+      # mem-gate into Homebrew's bin, where kandev's agentctl finds the profiles' "mem-gate --" prefix
+      T=$(security find-generic-password -s worker-gh-token -w 2>/dev/null) ||
+        { print -u2 "No worker-gh-token in the Keychain yet (see the setup notes)"; exit 1; }
+      print -r -- "$T" | ssh "$H" 'zsh -l -c "gh auth login --insecure-storage --with-token && gh auth setup-git"'
+      ssh "$H" "git config --global user.name $(printf %q "$(git config --global user.name)");
+        git config --global user.email $(printf %q "$(git config --global user.email)")"
+      rsh <<'EOF'
+set -e
+clone() {
+  if [ -d "$2/.git" ]; then git -C "$2" pull -q --ff-only; return; fi
+  mkdir -p "$2" && cd "$2" && git init -q && git remote add origin "https://github.com/$1.git" &&
+    git fetch -q origin && git checkout -q -f -B main origin/main
+}
+[ -n "${RULES_REPO:-}" ] && clone "$RULES_REPO" ~/.claude
+clone "${SETUP_REPO:-sfjchen/kandev-setup}" ~/dev/kandev-setup && ~/dev/kandev-setup/install.sh
+mkdir -p ~/Library/LaunchAgents
+# keeps the worker's rules and scripts current with main (both repos are pushed from main)
+# drops settings.json edits Claude Code makes on the worker first, since any local edit blocks a fast-forward pull,
+# then puts the agy-quota shim back if an agy self-update replaced it
+crontab -l 2>/dev/null | grep -q 'agy-quota -I' || { crontab -l 2>/dev/null | grep -v 'claude pull'
+  echo '*/30 * * * * git -C ~/.claude checkout -q -- settings.json; git -C ~/.claude pull -q --ff-only;' \
+    'git -C ~/dev/kandev-setup pull -q --ff-only; ~/dev/scripts/agy-quota -I >/dev/null'; } | crontab -
+ln -sf ~/dev/scripts/mem-gate "$(brew --prefix)/bin/mem-gate"
+# kandev profiles start agents through `mem-gate -- npx-direct --`, and kandev finds npx-direct in ~/.local/bin
+mkdir -p ~/.local/bin && ln -sf ~/dev/scripts/npx-direct ~/.local/bin/npx-direct
+# links Codex's rules (and through ~/.gemini/AGENTS.md, Antigravity's) to the copy the cron pull keeps current
+mkdir -p ~/.codex ~/.gemini && ln -sf ~/.claude/codex/AGENTS.md ~/.codex/AGENTS.md && ln -sf ~/.codex/AGENTS.md ~/.gemini/AGENTS.md
+git -C ~/dev/kandev-setup log --oneline -1
+EOF
+      # installs memguard (pauses builds at critical pressure, writes the ram.tsv samples mem-gate reads) and
+      # mem-incidents (logs crashes and slowdowns, tightens mem-gate after them)
+      for j in memguard mem-incidents; do
+        scp -q ~/Library/LaunchAgents/local.$j.plist "$H:Library/LaunchAgents/" &&
+          ssh "$H" "launchctl bootout gui/\$(id -u)/local.$j 2>/dev/null; mkdir -p ~/.claude/state ~/Library/Logs
+            launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/local.$j.plist" ||
+          print -u2 "$j did not load; log in on the worker's screen once, then rerun the config step"
+      done
+      # logs the main Mac's reachability and alerts the phone (ntfy topic from push-phone) when it drops
+      push-phone -i "$H" >/dev/null && ssh "$H" 'zsh -lc "main-watch -I"' ;;
+    kandev)
+      # a standby kandev the phone can use while the main Mac is off: same version, fork UI and profiles, bound to
+      # 127.0.0.1, compressed by Caddy and served tailnet-only at https://$H.<tailnet>.ts.net, Web Push on
+      rsh <<'EOF'
+brew trust kdlbs/kandev >/dev/null 2>&1; brew list kandev >/dev/null 2>&1 || brew install -q kdlbs/kandev/kandev
+launchctl print gui/$UID/com.kdlbs.kandev >/dev/null 2>&1 || kandev service install
+EOF
+      kandev-worker match && ssh "$H" 'zsh -lc "kandev-proxy -I"' && kandev-worker profiles ;;
+    check)
+      # reports what is still missing, including the agent logins that need you in a browser
+      rsh <<'EOF'
+pmset -g | grep -E 'SleepDisabled| sleep '
+tailscale status 2>/dev/null | head -3 || echo "tailscale: not up"
+df -h / | tail -1
+command -v mem-gate >/dev/null && mem-gate -s || echo "mem-gate: not on PATH, rerun the config step"
+launchctl print gui/$UID/local.main-watch &>/dev/null && main-watch -r 1 | head -1 || echo "main-watch: not loaded"
+for j in memguard mem-incidents; do
+  launchctl print gui/$(id -u)/local.$j >/dev/null 2>&1 && echo "$j: loaded" || echo "$j: not loaded"
+done
+codex login status 2>&1 | head -2 || true
+gh auth status 2>&1 | grep -E 'Logged in|account' | head -1
+EOF
+      print "Agent logins left: 'claude setup-token' here once per account (kandev passes each token as"
+      print "CLAUDE_CODE_OAUTH_TOKEN), then in 'ssh -t $H tmux new -As setup': codex login --device-auth, agy" ;;
+    *) print -u2 "unknown step $s"; exit 2 ;;
+  esac
+done

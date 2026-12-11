@@ -1,0 +1,63 @@
+#!/bin/zsh
+# Puts Caddy between `tailscale serve` and kandev on this Mac, to compress what kandev sends uncompressed: its 3.95 MB
+# JS bundle and 160 KB index page (measured 2026-12-07, no Content-Encoding), plus API JSON. That matters on the phone
+# and whenever Tailscale relays traffic (the 2 Macs went through the sfo relay on 2026-12-07, 430-480 ms per page).
+# Caddy listens on 127.0.0.1:38430 and proxies to kandev on 127.0.0.1:38429, WebSockets included. Streams
+# (text/event-stream) pass through uncompressed and unbuffered. kandev itself, its port and the localhost scripts
+# (notify-me, kandev-away, kandev-ws) stay as they are. Runs the same on the main Mac and the worker.
+#   kandev-proxy -I    installs Caddy if needed, writes the config and launchd job local.kandev-proxy, points
+#                      tailscale serve at it, then checks the page comes back compressed
+#   kandev-proxy -u    points tailscale serve straight at kandev again and unloads the job
+C=~/.config/kandev-proxy/Caddyfile P=~/Library/LaunchAgents/local.kandev-proxy.plist
+TS=$(command -v tailscale || print /Applications/Tailscale.app/Contents/MacOS/Tailscale)
+case $1 in
+  -I)
+    command -v caddy >/dev/null || brew install -q caddy || exit 1
+    mkdir -p ${C:h} ~/dev/logs
+    cat > $C <<'EOF'
+{
+	admin off
+	auto_https off
+}
+http://:38430 {
+	bind 127.0.0.1
+	encode zstd gzip {
+		match {
+			header Content-Type text/html*
+			header Content-Type text/css*
+			header Content-Type text/javascript*
+			header Content-Type application/javascript*
+			header Content-Type application/json*
+			header Content-Type image/svg+xml*
+		}
+	}
+	reverse_proxy 127.0.0.1:38429 {
+		flush_interval -1
+	}
+}
+EOF
+    caddy validate --config $C --adapter caddyfile >/dev/null 2>&1 || { caddy validate --config $C; exit 1 }
+    cat > $P <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.kandev-proxy</string>
+  <key>ProgramArguments</key><array><string>$(command -v caddy)</string><string>run</string>
+    <string>--config</string><string>$C</string><string>--adapter</string><string>caddyfile</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardErrorPath</key><string>$HOME/dev/logs/kandev-proxy.log</string>
+</dict></plist>
+EOF
+    launchctl bootout gui/$UID/local.kandev-proxy 2>/dev/null; launchctl bootstrap gui/$UID $P || exit 1
+    sleep 2
+    enc=$(curl -s -o /dev/null -D - -H 'Accept-Encoding: zstd, gzip' http://127.0.0.1:38430/ |
+      awk -F': ' 'tolower($1)=="content-encoding"{print $2}' | tr -d '\r')
+    [[ -n $enc ]] || { print -u2 "kandev-proxy: no compression from 38430, tailscale serve left on kandev"; exit 1 }
+    $TS serve --bg 38430 >/dev/null && print "kandev-proxy: tailscale serve -> 38430 ($enc) -> kandev 38429" ;;
+  -u)
+    $TS serve --bg 38429 >/dev/null; launchctl bootout gui/$UID/local.kandev-proxy 2>/dev/null
+    print "kandev-proxy: tailscale serve -> kandev 38429 directly" ;;
+  *) print -u2 "usage: kandev-proxy -I | -u"; exit 2 ;;
+esac

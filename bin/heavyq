@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""
+Shows the machine-wide heavy-job queue and estimates when a new job would start and finish, so a time estimate
+covers the wait behind other sessions' work, not only the job's own run time.
+  heavyq                 holders, waiters, detached jobs, RAM, and when a new plain or light job would start
+  heavyq [-l|-x] words   also the usual run time of past jobs whose command contains the words, and the finish time
+  heavyq -u cmd...       only the usual run seconds of that command, if it has clean history (heavy uses it to queue
+                         a light job that usually runs over HEAVY_LONG seconds as plain)
+Run times come from ~/.claude/state/heavy.tsv, which `heavy` appends to as each job ends: the median of a command's
+last 10 clean runs (of the exact command, else of its key). A job with no history counts as the median of all jobs
+and marks the estimate as rough.
+"""
+import os, re, statistics, subprocess, sys, time
+
+S = os.environ.get('HEAVY_STATE', os.path.expanduser('~/.claude/state'))
+SLOTS = [f'{S}/heavy.lock', f'{S}/heavy.lock.2', f'{S}/heavy.lock.3', f'{S}/heavy.lock.4']
+LIGHTS = [f'{S}/heavy.lock.l', f'{S}/heavy.lock.l2', f'{S}/heavy.lock.l3']
+NOW = time.time()
+LONG = int(os.environ.get('HEAVY_LONG') or 300)
+
+
+def sh(cmd):
+    """
+    Runs a command and returns its output, or an empty string when it fails.
+    """
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception:
+        return ''
+
+
+def key(cmd):
+    """
+    Reduces a command to the words that identify the job across runs: a stamp-run label, or the first 2 words that
+    are not wrappers, flags or environment settings, without their folders.
+    """
+    words = [w for w in cmd.split() if not w.startswith('-') and '=' not in w]
+    words = [os.path.basename(w) for w in words if os.path.basename(w) not in ('env', 'caffeinate', 'sh', 'zsh', 'bash')]
+    if 'stamp-run' in words[:-1]:
+        return words[words.index('stamp-run') + 1]
+    return ' '.join(words[:2])
+
+
+def history():
+    """
+    Reads the finished jobs as (key, run seconds, full command), clean exits only, oldest first.
+    """
+    rows = []
+    try:
+        for line in open(f'{S}/heavy.tsv'):
+            f = line.rstrip('\n').split('\t')
+            if len(f) == 6 and f[4] == '0':
+                rows.append((key(f[5]), int(f[3]), f[5]))
+    except OSError:
+        pass
+    return rows
+
+
+HIST = history()
+ANY = statistics.median([r[1] for r in HIST]) if HIST else 600
+
+
+def usual(cmd):
+    """
+    Returns the usual run seconds of a command and whether that number comes from its own history: the runs of the
+    exact command first, else those of its key. By key alone, `score.sh run 24` (usually 50-130 min) looked like 86 s
+    on Nov 30, since every `score.sh run N` shares 1 key.
+    """
+    runs = [r[1] for r in HIST if r[2] == cmd][-10:] or [r[1] for r in HIST if r[0] == key(cmd)][-10:]
+    return (statistics.median(runs), True) if runs else (ANY, False)
+
+
+if sys.argv[1:2] == ['-u']:
+    u, known = usual(' '.join(sys.argv[2:]))
+    if known:
+        print(int(u))
+    sys.exit(0)
+
+
+def job(pid):
+    """
+    Returns the command a heavy process wraps, without the heavy prefix and its flag.
+    """
+    args = sh(['ps', '-o', 'args=', '-p', str(pid)])
+    m = re.search(r'heavy(?: -[xl])? (.*)', args)
+    return m.group(1) if m else ''
+
+
+def mins(sec):
+    """
+    Formats seconds as minutes, with 1 decimal under 10 minutes.
+    """
+    return f'{sec / 60:.1f} min' if sec < 600 else f'{sec / 60:.0f} min'
+
+
+def clock(sec):
+    """
+    Formats a time that many seconds from now as a clock time.
+    """
+    return time.strftime('%-I:%M %p', time.localtime(NOW + sec))
+
+
+# Collects the holders: pid -> [class, seconds running, seconds left, known, command]. A job holding more than 1
+# slot runs alone.
+held = {}
+for path in SLOTS + LIGHTS:
+    try:
+        held.setdefault(os.readlink(path), []).append((path, os.lstat(path).st_mtime))
+    except OSError:
+        pass
+hold = {}
+for pid, got in held.items():
+    cmd = job(pid)
+    if cmd:
+        # a light job that borrowed a plain slot still counts as light, unless heavy queued it as plain for its
+        # long past runs
+        u, known = usual(cmd)
+        lt = got[0][0] in LIGHTS or ' -l ' in sh(['ps', '-o', 'args=', '-p', pid]) and not (known and u > LONG)
+        c = 'x' if len(got) > 1 else 'l' if lt else 'h'
+        hold[pid] = [c, NOW - min(m for _, m in got), 0, False, cmd]
+for h in hold.values():
+    u, h[3] = usual(h[4])
+    # A job already past its usual time is assumed to need a quarter of its elapsed time more.
+    h[2] = u - h[1] if u > h[1] else h[1] / 4
+    h[3] = h[3] and u > h[1]
+
+# Collects the waiters in arrival order: [class, usual seconds, known, command].
+wait = []
+try:
+    tickets = sorted(os.listdir(f'{S}/heavy.q'), key=lambda t: [int(x) for x in t.split('.')])
+except (OSError, ValueError):
+    tickets = []
+for t in tickets:
+    cmd = job(t.split('.')[-1])
+    if cmd:
+        try:
+            c = open(f'{S}/heavy.q/{t}').read().strip() or 'h'
+        except OSError:
+            c = 'h'
+        wait.append([c, *usual(cmd), cmd])
+
+free = int(sh(['sysctl', '-n', 'kern.memorystatus_level']) or 0)
+# The RAM gates are assumed to stay where they are now, with at least the slots already in use.
+cap = max(1 + sum(free >= int(os.environ.get(k, d)) for k, d in (('HEAVY_FREE', 30), ('HEAVY_FREE3', 45),
+                                                                 ('HEAVY_FREE4', 55))),
+          sum(1 for h in hold.values() if h[0] == 'h'))
+lcap = max(1 + (free >= int(os.environ.get('HEAVY_FREE_L2', 30))) + (free >= int(os.environ.get('HEAVY_FREE_L3', 40))),
+           sum(1 for h in hold.values() if h[0] == 'l'))
+
+
+def start(cls):
+    """
+    Simulates the queue first come first served and returns (seconds until a new job of this class starts, whether
+    every run time behind that number came from history).
+    """
+    plain, light, sure = [0.0] * cap, [0.0] * lcap, True
+    for i, h in enumerate(v for v in hold.values() if v[0] != 'l'):
+        if h[0] == 'x':
+            plain, light = [h[2]] * cap, [h[2]] * lcap
+        else:
+            plain[i % cap] = max(plain[i % cap], h[2])
+        sure = sure and h[3]
+    for i, h in enumerate(v for v in hold.values() if v[0] == 'l'):
+        light[i % lcap], sure = max(light[i % lcap], h[2]), sure and h[3]
+    for c, u, known, _ in wait + [[cls, 0, True, '']]:
+        if c == 'x':
+            t = max(plain + light)
+            plain, light = [t + u] * cap, [t + u] * lcap
+        elif c == 'l':
+            i = light.index(min(light))
+            t, light[i] = light[i], light[i] + u
+        else:
+            i = plain.index(min(plain))
+            t, plain[i] = plain[i], plain[i] + u
+        sure = sure and known
+    return t, sure
+
+
+names = {'h': 'plain', 'l': 'light', 'x': 'alone'}
+print(f'RAM free {free}%, load {os.getloadavg()[0]:.1f} on {os.cpu_count()} cores, '
+      f'{cap} plain and {lcap} light slot(s) open at this RAM')
+for pid, h in hold.items():
+    left = f'about {mins(h[2])} left' if h[3] else f'no clean history, guessing {mins(h[2])} left'
+    print(f'running  {names[h[0]]:5} {mins(h[1])} so far, {left}: {h[4][:90]}')
+for c, u, known, cmd in wait:
+    print(f'waiting  {names[c]:5} usually {mins(u)}{"" if known else " (guess)"}: {cmd[:90]}')
+if not hold and not wait:
+    print('queue is empty')
+other = [l for l in sh([os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ljob'), '-s']).splitlines()
+         if ' running' in l]
+if other:
+    print('detached jobs (outside the queue unless they call heavy): ' + ', '.join(l.split()[0] for l in other))
+
+args = sys.argv[1:]
+cls = {'-l': 'l', '-x': 'x'}.get(args[0], 'h') if args else 'h'
+words = ' '.join(a for a in args if a not in ('-l', '-x'))
+u, known = usual(words) if words else (0, False)
+cls = 'h' if cls == 'l' and known and u > LONG else cls
+for c in ([cls] if words else ['h', 'l']):
+    t, sure = start(c)
+    print(f'a new {names[c]} job would start {"now" if t < 5 else "in about " + mins(t) + " (" + clock(t) + ")"}'
+          f'{"" if sure else " - rough, some run times are guesses"}')
+if words:
+    runs = [r[1] for r in HIST if words in r[2]][-10:]
+    if runs:
+        u = statistics.median(runs)
+        print(f'"{words}" usually runs {mins(u)} ({len(runs)} past runs), so it would finish around {clock(t + u)}')
+    else:
+        print(f'"{words}" has no past runs in the queue log, so only the start time is estimated')

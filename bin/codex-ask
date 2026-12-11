@@ -1,0 +1,327 @@
+#!/bin/bash
+# Asks OpenAI Codex (ChatGPT Plus login, separate quota) to challenge Claude's work from a different vendor's view.
+# The `advisor` agent verifies whether Claude's answer is right. Codex instead argues against it and brings
+# approaches Claude did not consider. It never edits files.
+# When Codex's usage limit is hit, and only then, the same ask reruns on Google Antigravity (`agy`, Google AI Pro,
+# separate quota) with the same prompts. I turned this on knowing Google's FAQ says wrapping `agy`
+# inside another coding agent is not supported on consumer plans. CODEX_ASK_FALLBACK=off turns it off, and -b codex
+# or -b agy pins 1 backend.
+# Usage: codex-ask <plan|review|stuck|perspectives> [-C dir] [-b backend] [-m model] [-e effort] [-p proposal] [--]
+#   [problem...]
+# The problem (goal, constraints, evidence, paths, no conclusions) comes from the args, or from stdin when none are
+# given. -p holds Claude's proposal, answer or diagnosis as text or @file. With -p, Codex first answers the problem
+# blind in 1 turn, then sees the proposal in a 2nd turn of the same thread and compares, so Claude's framing cannot
+# anchor it.
+# Prints the final message, after a "Backend: antigravity" line on stderr when the fallback ran. The JSON logs and
+# final messages go to ~/dev/logs/codex/. -m names a model of the first backend. The Antigravity fallback uses
+# $CODEX_ASK_AGY_MODEL, or agy's default model when that is unset.
+# Each turn stops after $CODEX_ASK_TIMEOUT seconds (default 600), since Codex turns occasionally stall.
+# Antigravity has no read-only sandbox flag, so its turns run with file writes denied and only read-only commands
+# (git status/diff/log/show/blame, grep, ls, wc, cat, head, tail) allowed, and no web reads. Any other command is
+# refused and ends that turn with no answer, so the prompt tells Antigravity which commands it has. No backend's
+# rules are airtight, so each turn compares the repo before and after: a review turn that changed the working tree
+# prints a warning, and a worker turn that moved HEAD or the branch fails.
+# Exit codes: 0 answer printed, 1 a backend failed or gave no answer, 2 usage error, 3 usage limit on every backend
+# (for Antigravity, its 95% weekly cap in agy-quota counts as the limit)
+# tried (the caller uses the `advisor` agent alone, or for `do` does the work itself).
+#
+# Worker mode: codex-ask do [-C repo] [-n name] [-r thread] [-b backend] [-m model] [-e effort] [--] [brief...]
+# (also installed as `codex-do`). Codex edits code here instead of reviewing it. The brief (goal, files in scope,
+# acceptance checks, out of scope) comes from the args or stdin. Without -r it makes the git worktree
+# ~/dev/<repo>-cx-<name> on a new branch codex/<name> from the repo's HEAD (uncommitted changes are not in it) and
+# runs 1 workspace-write turn there (with no -n and -C <a worker's worktree> it starts a new thread in that worktree
+# instead). With -r <thread> and -C <that worktree> it sends a follow-up to the same
+# thread. The worker never runs git commit or push itself. After each worker turn this script lands the work (owner,
+# 2026-12-06: always commit and push): it commits the diff on codex/<name>, rebases onto origin/main, runs
+# $CODEX_DO_CHECK there when set, and pushes to main. A rebase conflict or a failed check pushes the branch instead and
+# prints NOT LANDED, for Claude to merge. CODEX_DO_LAND=off leaves the diff uncommitted as before. Prints the final
+# message, the thread id, the worktree and what landed.
+# Any number of workers run at once, gated on this host's free memory by mem-gate (shared with kandev agents),
+# each turn stops after $CODEX_DO_TIMEOUT seconds (default 1800). Effort without -e: Codex (gpt-6.2-sol) runs
+# reviews at high and workers at medium, since its credits are scarce. Antigravity (Gemini 4 Hydrogen) runs both at
+# high, the level Google benchmarks it at. A brief that makes the worker list every rule lets medium do the same work
+# for 1/3 less quota . $CODEX_ASK_AGY_EFFORT sets Antigravity's level alone. `agy -p /usage --output-format json` prints what is left. On Antigravity the worker runs in auto mode: edits and sandboxed commands go through, anything riskier is
+# refused. Killing this script (INT, TERM, HUP) also stops the running backend turn.
+set -euo pipefail
+usage="usage: codex-ask <plan|review|stuck|perspectives|do> [-C dir] [-b codex|agy] [-m model] [-e effort]"\
+"  [-p proposal|@file] [-n name] [-r thread] [--] [problem]"
+die() { echo "codex-ask: $1" >&2; exit "${2:-2}"; }
+[[ ${0##*/} == codex-do ]] && set -- do "$@"
+[[ $# -ge 1 ]] || die "$usage"
+mode=$1; shift
+[[ $mode =~ ^(plan|review|stuck|perspectives|do)$ ]] || die "unknown mode $mode. $usage"
+dir=$PWD; be=; model=; effort=; aeff=${CODEX_ASK_AGY_EFFORT:-high}; prop=; name=; rtid=; sb=read-only; lim=${CODEX_ASK_TIMEOUT:-600}
+ceff=high
+if [[ $mode == do ]]; then ceff=medium; sb=workspace-write; lim=${CODEX_DO_TIMEOUT:-1800}; fi
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -C|-b|-m|-e|-p|-n|-r) [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value"
+      case $1 in
+        -C) dir=$2 ;; -b) be=$2 ;; -m) model=$2 ;; -e) effort=$2 ;; -p) prop=$2 ;; -n) name=$2 ;; -r) rtid=$2 ;;
+      esac; shift 2 ;;
+    --) shift; break ;;
+    -*) die "unknown flag $1. $usage" ;;
+    *) break ;;
+  esac
+done
+[[ $be =~ ^(codex|agy)?$ ]] || die "unknown backend $be. $usage"
+# Refuses a run pinned to Antigravity before it makes a worktree when agy-quota holds agy at its 95% weekly cap.
+aq=$HOME/dev/scripts/agy-quota
+[[ $be != agy ]] || "$aq" -q || [[ $? -ne 3 ]] || die "agy is at its 95% weekly cap: $("$aq" 2>&1)" 3
+if [[ $# -gt 0 ]]; then prob=$*; else prob=$(cat); fi
+[[ -n ${prob//[[:space:]]/} ]] || die "empty problem"
+if [[ $prop == @* ]]; then [[ -r ${prop#@} ]] || die "cannot read ${prop#@}"; prop=$(<"${prop#@}"); fi
+
+[[ $mode == do && $name =~ [^A-Za-z0-9._-] ]] && die "-n takes letters, digits, dot, dash and underscore only"
+wrole="You are a worker for another AI agent (Claude, by Anthropic), which planned this task and will review your \
+diff. Work only inside this git worktree. Do the whole task in the brief below, as far as you can take it, and no \
+more: do not touch files outside its scope and do not refactor unasked. Do not run git commit, push or switch \
+branches yourself: once your turn ends, the script commits your diff and pushes it to main if the checks pass, so \
+leave the tree in a state that should ship. Follow AGENTS.md. Run the checks the brief names. If the brief is \
+ambiguous or you are blocked, stop and say what is missing instead of guessing. \
+End with 3 short sections - Files changed (1 line each on why), Checks run (command and result), Open questions."
+role="You are the adversarial second opinion for another AI agent (Claude, by Anthropic). A separate reviewer already \
+checks whether Claude's work is correct. Your job is different - find where it is wrong, weak or narrow, and bring \
+the approaches and perspectives a different team would take. Do not edit files. Read the code, docs and data the \
+problem points to and run read-only checks. Mark each claim verified (you checked it) or unverified (reasoned \
+hypothesis worth testing). Keep unverified ideas if they are worth testing - new angles are the point. No praise, no \
+restating the problem."
+case $mode in
+  plan|perspectives) blind="Answer the problem yourself before seeing any proposal: the approach you would take and \
+why, 1-2 materially different alternatives, the hardest constraint or failure mode, and the cheapest path that \
+still meets the goal. Under 250 words." ;;
+  stuck) blind="Diagnose the problem yourself before seeing any diagnosis: the most likely root cause, 2 competing \
+hypotheses, and the single experiment that best splits them. Under 250 words." ;;
+  review|do) blind="" ;;
+esac
+verdict="Reply under 350 words in this shape:
+Mode: $mode (adversarial)
+Verdict: 1 line - keep / change X first / wrong approach
+Strongest objection: the 1 issue most likely to make this fail or be rejected, with file:line or source
+Findings: up to 4 more, most severe first, each tagged verified or unverified, with the fix
+Different approach: the best option Claude did not take, what it buys and costs
+Would change my mind: 1 line"
+if [[ $mode == review ]]; then
+  task="Red-team the work below as a hostile maintainer, grader or user would. Hunt for broken edge cases, wrong \
+assumptions, missing tests, claims without evidence, and simpler or more standard designs.
+$verdict"
+else
+  task="Now compare your own answer with Claude's proposal below. Where they differ, argue for whichever is better \
+and say why. Do not drift toward Claude's view just because it is the proposal.
+$verdict"
+fi
+
+logs=$HOME/dev/logs/codex; mkdir -p "$logs"
+base=$logs/$mode-$(date +%Y%m%d-%H%M%S)-$$
+if [[ $mode == do ]]; then
+  # Any number of workers run at once, on either backend (owner, 2026-12-01), held back only by free memory through
+  # mem-gate, the same per-host gate kandev agents use, so Codex workers and kandev agents share 1 pool on each
+  # machine. memguard stays the safety net under it.
+  mem-gate -p $$ || die "no memory for another worker after mem-gate's wait (mem-gate -s shows the bar)" 1
+  if [[ -n $rtid ]]; then
+    [[ $(git -C "$dir" branch --show-current 2>/dev/null) == codex/* ]] ||
+        die "-r needs -C <the worker's worktree>, and $dir is not on a codex/ branch" 2
+  elif [[ -z $name && $(git -C "$dir" branch --show-current 2>/dev/null) == codex/* ]]; then
+    : # A new thread in a worker's own worktree carries on there, as when another backend takes over its job.
+  else
+    top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || die "$dir is not in a git repo" 2
+    name=${name:-$(date +%m%d-%H%M)}; dir=$HOME/dev/${top##*/}-cx-$name
+    git -C "$top" worktree add -q "$dir" -b "codex/$name" >&2 || die "cannot make the worktree $dir" 1
+  fi
+fi
+# Holds agy's session-only settings: no auto mode, so every write and command needs approval, which a headless run
+# refuses. The allow list is the read-only command set. The deny rule blocks file writes in any mode.
+aset='{"agentMode":"","toolPermission":"request-review","enableTerminalSandbox":true,"permissions":{"allow":'\
+'["command(git status)","command(git diff)","command(git log)","command(git show)","command(git blame)",'\
+'"command(grep)","command(ls)","command(wc)","command(cat)","command(head)","command(tail)"],"deny":'\
+'["write_file(*)","read_url(*)"]}}'
+wset='{"agentMode":"auto","permissions":{"deny":["command(sudo)","command(git commit)","command(git push)"]}}'
+anote="Your shell runs only these commands: git status, git diff, git log, git show, git blame, grep, ls, wc, cat, \
+head, tail, with no redirects or pipes into other commands, and no web access. Any other command ends the run with \
+no answer. Use your file reading and search tools for everything else."
+
+# Prints the state of the repo at $dir that a turn must not change: HEAD and the branch for a worker, plus a hash
+# of the working tree for a read-only ask. Prints nothing outside a git repo.
+snap() {
+  git -C "$dir" rev-parse HEAD --abbrev-ref HEAD 2>/dev/null || return 0
+  [[ $sb != read-only ]] || { git -C "$dir" status --porcelain; git -C "$dir" diff HEAD; } | shasum
+}
+
+# Runs 1 turn on backend $b (fresh, or resuming thread $2), leaves its final message in $base.$b.$1.out, and exits
+# on failure: 3 on a usage limit, 1 otherwise.
+turn() {
+  local tag=$b.$1 tid=$2 msg=$3 rc fails cmd pre cpid lims='usage limit|rate limit|too many requests|out of credits'
+  if [[ $b == codex ]]; then
+    cmd=(codex exec)
+    [[ -n $tid ]] && cmd+=(resume)
+    cmd+=(-m "$mdl" -c model_reasoning_effort="${effort:-$ceff}" -c sandbox_mode="$sb" --skip-git-repo-check --json
+        -o "$base.$tag.out")
+    if [[ -z $tid ]]; then cmd+=(-s "$sb" "$msg"); else cmd+=("$tid" "$msg"); fi
+  else
+    # agy-quota holds Antigravity at 95% of its week, which counts as a usage limit (exit 3)
+    "$aq" -q || [[ $? -ne 3 ]] || die "agy is at its 95% weekly cap: $("$aq" 2>&1)" 3
+    if [[ $sb == read-only ]]; then
+      cmd=(agy -p "$anote
+
+$msg" --settings "$aset")
+    else
+      cmd=(agy -p "$msg" --settings "$wset")
+    fi
+    cmd+=(--output-format json --effort "${effort:-$aeff}" --print-timeout "${lim}s")
+    [[ -n $mdl ]] && cmd+=(--model "$mdl")
+    [[ -n $tid ]] && cmd+=(--conversation "$tid")
+  fi
+  pre=$(snap)
+  # Runs the backend in the background so a signal to this shell reaches the trap and stops the backend too.
+  (cd "$dir" && exec gtimeout -k 10 $((lim + 30)) "${cmd[@]}" </dev/null >"$base.$tag.jsonl" 2>"$base.$tag.err") &
+  cpid=$!
+  trap 'kill $cpid 2>/dev/null' TERM
+  set +e
+  wait $cpid
+  rc=$?
+  set -e
+  trap - TERM
+  if [[ $(snap) != "$pre" ]]; then
+    [[ $sb == read-only ]] || die "$b moved HEAD or the branch in $dir, which a worker must not ($base.$tag.jsonl)" 1
+    echo "codex-ask: warning - the working tree in $dir changed during the $b $1 turn" >&2
+  fi
+  # agy exits 0 on some failures (sign-in, refused tools), so its status field decides, not the exit code.
+  if [[ $b == agy ]]; then
+    # A refused command gives SUCCESS with a blank response, which must not count as an answer.
+    jq -r 'select(.status == "SUCCESS") | .response | select(. != null and test("\\S"))' "$base.$tag.jsonl" \
+        >"$base.$tag.out" 2>/dev/null || true
+    fails=$(jq -r 'select(.status != "SUCCESS") | "\(.status): \(.error)"' "$base.$tag.jsonl" 2>/dev/null || true)
+    # Only agy's own error field is checked for a limit, never its stderr, which holds unrelated text.
+    grep -qiE "$lims|quota|resource.exhausted" <<<"$fails" && die "$b usage limit hit ($base.$tag.jsonl)" 3
+    [[ -s $base.$tag.out ]] || fails+=" $(tail -5 "$base.$tag.err")"
+  else
+    # Only top-level error and turn.failed events count, so prompt text and config warnings never match.
+    fails=$(grep -E '^\{"type":"(error|turn\.failed)"' "$base.$tag.jsonl" || true)
+  fi
+  [[ $rc -eq 0 && -s $base.$tag.out ]] && return 0
+  # the agy shim's watchdog stops a turn that reaches the cap, and its refusal leaves no JSON
+  [[ $b == agy ]] && { "$aq" -q || [[ $? -ne 3 ]] || die "agy reached its 95% weekly cap ($base.$tag.err)" 3; }
+  [[ $rc -eq 124 ]] && die "$b $1 turn timed out after ${lim}s ($base.$tag.jsonl)" 1
+  [[ $b == codex ]] && grep -qiE "$lims" <<<"$fails" && die "$b usage limit hit ($base.$tag.jsonl)" 3
+  grep -qi 'authenticat' <<<"$fails" && die "$b is signed out, run \`$b\` once in a terminal to sign in" 1
+  [[ $rc -eq 0 ]] && die "$b exited 0 but gave no answer: ${fails:-none} ($base.$tag.jsonl)" 1
+  die "$b exited $rc: ${fails:-see $base.$tag.err} ($base.$tag.jsonl)" 1
+}
+
+# Prints the thread id that backend $b recorded in the log of turn $1, or nothing.
+thread() {
+  if [[ $b == codex ]]; then
+    grep -m1 -oE '"thread_id":"[^"]+"' "$base.$b.$1.jsonl" | cut -d'"' -f4
+  else
+    jq -r '.conversation_id // empty' "$base.$b.$1.jsonl"
+  fi
+}
+
+# Runs the whole ask on backend $b with model $mdl and prints the blind answer (when there is one) and the verdict.
+# In `do` mode it runs the 1 worker turn and prints its final message, thread, worktree and changed files.
+ask() {
+  local tid
+  if [[ $mode == do ]]; then
+    if [[ -n $rtid ]]; then turn final "$rtid" "$prob"; else turn final "" "$wrole
+
+Brief:
+$prob"; fi
+    cat "$base.$b.final.out"
+    printf '\nBackend: %s\nThread: %s\nWorktree: %s (branch %s)\nChanged files:\n' "$b" "${rtid:-$(thread final)}" \
+        "$dir" "$(git -C "$dir" branch --show-current)"
+    git -C "$dir" status --short
+    return
+  fi
+  if [[ -n $blind && -n $prop ]]; then
+    turn blind "" "$role
+
+$blind
+
+Problem:
+$prob"
+    tid=$(thread blind)
+    [[ -n $tid ]] || die "no thread id in $base.$b.blind.jsonl" 1
+    printf 'Blind answer:\n%s\n\n' "$(<"$base.$b.blind.out")"
+    turn final "$tid" "$task
+
+Claude's proposal:
+$prop"
+  else
+    # Without a proposal, plan, stuck and perspectives get only the blind answer: a fresh view, nothing to compare.
+    [[ $mode != review && -z $prop ]] && task=$blind
+    local tail=; [[ -n $prop ]] && tail="
+
+Claude's proposal:
+$prop"
+    turn final "" "$role
+
+$task
+
+Problem:
+$prob$tail"
+  fi
+  cat "$base.$b.final.out"
+}
+
+# Tries Codex first unless -b pins a backend. Only a usage limit (exit 3) on unpinned Codex moves on to Antigravity,
+# unless CODEX_ASK_FALLBACK=off.
+# Runs `ask` on backend $b in the background and waits, so the signal trap below can stop it mid-turn. Leaves its
+# output in $base.$b.txt and its exit code in $rc.
+run() {
+  rc=0
+  (ask) >"$base.$b.txt" &
+  apid=$!
+  wait $apid || rc=$?
+}
+apid=; trap 'kill $apid 2>/dev/null; wait $apid 2>/dev/null || true; exit 143' INT TERM HUP
+b=${be:-codex}; mdl=$model
+[[ $b == codex && -z $mdl ]] && mdl=gpt-6.2-sol
+run
+if [[ $rc -eq 3 && -z $be && -z $rtid && ${CODEX_ASK_FALLBACK:-} != off ]]; then
+  echo "Backend: antigravity (Codex usage limit hit)" >&2
+  b=agy; mdl=${CODEX_ASK_AGY_MODEL:-}
+  run
+fi
+if [[ $rc -ne 0 ]]; then
+  # Names the worktree and thread of a failed worker, so the caller can inspect it or send a follow-up.
+  [[ $mode != do ]] || echo "Worktree: $dir, thread: ${rtid:-$(thread final 2>/dev/null || true)}" >&2
+  exit "$rc"
+fi
+cat "$base.$b.txt"
+
+# Commits the worker's diff on its branch, rebases it onto origin/main, runs $CODEX_DO_CHECK, and pushes it to main,
+# retrying a rejected push. Pushes the branch instead and prints NOT LANDED when the rebase conflicts, the check fails
+# or main keeps moving.
+land() {
+  local msg try
+  git -C "$dir" add -A
+  if ! git -C "$dir" diff --cached --quiet; then
+    msg=$(grep -vE '^[[:space:]]*($|#|DONE$|DECLINED$|[|]|-+$)' "$base.$b.final.out" | head -1 | sed -E 's/\[([^]]*)\]\([^)]*\)/\1/g; s/[*`#]//g; s/^[[:space:]-]+//' |
+        cut -c1-100)
+    git -C "$dir" commit -q -m "${msg:-Worker turn $(date +%F)}" || { echo "NOT LANDED: commit failed in $dir"; return; }
+  fi
+  git -C "$dir" remote get-url origin >/dev/null 2>&1 || { echo "Committed in $dir (no origin to push to)"; return; }
+  for try in 1 2 3; do
+    git -C "$dir" fetch -q origin main
+    [[ -n $(git -C "$dir" rev-list origin/main..HEAD) ]] || { echo "Landed: nothing new beyond main"; return; }
+    if ! git -C "$dir" rebase -q origin/main >/dev/null 2>&1; then
+      git -C "$dir" rebase --abort 2>/dev/null
+      git -C "$dir" push -q -f origin HEAD:"refs/heads/$(git -C "$dir" branch --show-current)"
+      echo "NOT LANDED: conflicts with main, branch $(git -C "$dir" branch --show-current) pushed for Claude"
+      return
+    fi
+    if [[ -n ${CODEX_DO_CHECK:-} ]] && ! (cd "$dir" && heavy -l bash -c "$CODEX_DO_CHECK") >"$base.check.log" 2>&1; then
+      git -C "$dir" push -q -f origin HEAD:"refs/heads/$(git -C "$dir" branch --show-current)"
+      echo "NOT LANDED: check failed ($base.check.log), branch $(git -C "$dir" branch --show-current) pushed"
+      return
+    fi
+    if git -C "$dir" push -q origin HEAD:main 2>/dev/null; then
+      echo "Landed on main at $(git -C "$dir" rev-parse --short HEAD)"
+      return
+    fi
+  done
+  git -C "$dir" push -q -f origin HEAD:"refs/heads/$(git -C "$dir" branch --show-current)"
+  echo "NOT LANDED: main kept moving, branch $(git -C "$dir" branch --show-current) pushed"
+}
+[[ $mode == do && ${CODEX_DO_LAND:-on} != off ]] && land
+exit 0

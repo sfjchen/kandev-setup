@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""
+kandev-away - sends kandev's phone notifications (the Web Push provider) only while I'm away from the Mac.
+
+Every minute (launchd local.kandev-away) it reads how long the keyboard and mouse have been idle and whether the
+screen is locked. Active (idle under AWAY_MIN and unlocked) turns Web Push off, so the Mac's own notifications are the
+only ones; away turns it back on. It patches kandev only when the state changes and logs each change to
+~/dev/logs/kandev-away.log. If kandev is down it does nothing.
+
+  kandev-away          applies the current state
+  kandev-away -n       prints idle seconds, lock state and what it would set
+"""
+import json, os, re, subprocess, sys, urllib.request
+
+AWAY_MIN = 10
+BASE = "http://127.0.0.1:38429"
+
+
+def env(key):
+    """
+    Returns a setting from the environment, else from ~/.config/kandev-setup/env, since launchd starts with neither.
+    """
+    f = os.path.expanduser("~/.config/kandev-setup/env")
+    vals = dict(re.findall(r'^(?:export )?(\w+)=["\']?([^"\'\n]*)', open(f).read(), re.M)) if os.path.exists(f) else {}
+    return os.environ.get(key) or vals.get(key, "")
+
+
+PROVIDER = env("KANDEV_PUSH_PROVIDER_ID")
+STATE = os.path.expanduser("~/.kandev/away-state")
+
+
+def idle_s():
+    """
+    Returns seconds since the last keyboard or mouse input.
+    """
+    out = subprocess.run(["ioreg", "-c", "IOHIDSystem"], capture_output=True, text=True).stdout
+    m = re.search(r'"HIDIdleTime" = (\d+)', out)
+    return int(m[1]) / 1e9 if m else 0.0
+
+
+def locked():
+    """
+    Reports whether the login screen is locked.
+    """
+    out = subprocess.run(["ioreg", "-n", "Root", "-d1", "-a"], capture_output=True, text=True).stdout
+    return bool(re.search(r"<key>CGSSessionScreenIsLocked</key>\s*<true/>", out))
+
+
+def req(method, path, body=None, headers=None):
+    """
+    Sends 1 request to kandev and returns the response body as text.
+    """
+    r = urllib.request.Request(BASE + path, method=method, data=json.dumps(body).encode() if body else None,
+                               headers={"Content-Type": "application/json", **(headers or {})})
+    return urllib.request.urlopen(r, timeout=10).read().decode()
+
+
+idle, lk = idle_s(), locked()
+away = lk or idle >= AWAY_MIN * 60
+if len(sys.argv) > 1 and sys.argv[1] == "-n":
+    print(f"idle {idle:.0f}s locked={lk} -> phone push {'on' if away else 'off'}")
+    sys.exit(0)
+want = "on" if away else "off"
+if os.path.exists(STATE) and open(STATE).read().strip() == want:
+    sys.exit(0)
+try:
+    tok = re.search(r'"interimSettingsInterlockToken":"([^"]+)"', req("GET", "/"))[1]
+    req("PATCH", f"/api/v1/notification-providers/{PROVIDER}", {"enabled": away},
+        {"X-Kandev-Interim-Settings-Interlock": tok})
+except Exception as e:
+    print(f"kandev unreachable: {e}", file=sys.stderr)
+    sys.exit(0)
+open(STATE, "w").write(want)
+print(subprocess.run(["date", "+%F %T"], capture_output=True, text=True).stdout.strip(), f"phone push {want}",
+      f"(idle {idle:.0f}s, locked={lk})")

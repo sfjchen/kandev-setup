@@ -1,0 +1,146 @@
+#!/bin/bash
+# mem-gate - holds an agent back until the machine it runs on has room for it, so parallel agents can't push a
+# machine into a freeze. Each host gates itself (the main Mac, the worker Mac or any later one), because kandev starts
+# an agent through this script on whichever host runs it: every kandev agent profile has command_prefix
+# "mem-gate --", and codex-ask/codex-do claim their worker slots through `mem-gate -p`.
+#
+# Rule: an agent starts at once when no other gated agent runs on this host. Otherwise it starts when all of these
+# hold, and waits while any fails:
+#   - pressure is not critical (macOS level 4; on Linux, PSI memory "some" avg10 over 40%)
+#   - free memory is at least MIN_FREE_PCT of RAM (default 15), counting each agent started in the last 90 s as
+#     FRESH_PCT (default 2) less, since its memory shows only after its tools load
+#   - swap rose at most SWAP_RISE_GB (default 4) above its 5-min low (macOS, from memguard's 1-min ram.tsv samples)
+#   - the boot disk, where macOS swap lives, has at least MIN_DISK_GB free (default 10)
+# Warn pressure (compression and some swap) is allowed: it is slower but safe. Why these numbers, from this Mac
+# (M4, 16 GB) on Nov 21-Dec 3 (15,769 memguard samples, 4 jetsam reports, memguard.log):
+#   - an agent is small: claude CLI sessions run 230-400 MB, so 3% of 16 GB covers 1 with room to spare. The real
+#     memory hogs are builds and scoring jobs (9.3 GB golangci-lint on Nov 20), which heavy and memguard own.
+#   - warn held 12% of the time, mostly at 30-40% free, with no freeze, kill or panic logged; requiring normal
+#     pressure would have blocked agents for no reason. Critical came in 15 episodes of 1-5 min, at 17-33% free.
+#   - the only damaging event, Nov 30 07:21, was swap climbing 4.2 to 21.3 GB in an hour (3 runaway scoring jobs)
+#     while free% sat flat near 34, so swap growth is the early signal, not free%.
+#   - jetsam on macOS only killed small daemons over their own limits (4 reports), never an app or agent.
+# Prior art: GNU parallel --memfree (start no job below a free floor) and the sustained-signal rules of systemd-oomd
+# and Kubernetes eviction. Pausing or killing agents after they start is left to memguard, which pauses builds and
+# Python at critical pressure; agents stay running, since a stopped agent would drop its API stream.
+# The defaults start loose on purpose (Dec 3): mem-incidents tightens ~/.config/mem-gate 1 step after each crash or
+# long slowdown, and the check-ins loosen it again when the logs show room. Every decision (start, wait, give up)
+# goes to ~/dev/data/mem-gate/decisions.jsonl with the signals behind it.
+# A host overrides any default in ~/.config/mem-gate (shell lines like MIN_FREE_PCT=20). Being percents, the bars
+# scale to each host's RAM. Waits up to MAX_WAIT_MIN (default 30) and exits 75, which fails the kandev session and
+# sends its session.failed alert.
+#
+# The count and the claim happen inside a mkdir lock (atomic), so 2 agents starting in the same second can't both
+# see room. The lock holds its owner's pid and start time and is taken over only once that process is gone. A slot
+# file holds its process's start time (C locale, UTC), so a dead agent's slot is dropped even if its pid is reused.
+#   mem-gate -- <cmd> [args...]   waits, claims a slot for this pid, then execs cmd (the slot lives as long as cmd)
+#   mem-gate -p <pid>             waits and claims a slot for an existing process, then returns (for codex-ask)
+#   mem-gate -s                   prints the signals, running agents and whether 1 more would start
+set -u
+D=${MEM_GATE_DIR:-$HOME/.cache/mem-gate}; mkdir -p "$D/slots"
+MIN_FREE_PCT=${MIN_FREE_PCT:-15} FRESH_PCT=${FRESH_PCT:-2} SWAP_RISE_GB=${SWAP_RISE_GB:-4}
+MIN_DISK_GB=${MIN_DISK_GB:-10} MAX_WAIT_MIN=${MAX_WAIT_MIN:-30}
+[[ -f $HOME/.config/mem-gate ]] && . "$HOME/.config/mem-gate"
+TSV=$HOME/.claude/state/ram.tsv
+if [[ $(uname) == Darwin ]]; then
+  free_pct() { /usr/sbin/sysctl -n kern.memorystatus_level; }
+  pressure() { /usr/sbin/sysctl -n kern.memorystatus_vm_pressure_level; }
+  mtime() { stat -f %m "$1"; }
+  # prints how many GB swap is above its lowest point in memguard's samples from the last 5 min (0 without any), so a
+  # spike shows within a minute
+  swap_rise() {
+    local now=$(date +%s) used
+    used=$(/usr/sbin/sysctl -n vm.swapusage | awk '{for (i = 1; i < NF; i++) if ($i == "used") print $(i + 2) + 0}')
+    [[ -r $TSV ]] || { echo 0; return; }
+    tail -n 12 "$TSV" | awk -F'\t' -v now="$now" -v used="$used" \
+      'now - $1 <= 300 && (lo == "" || $4 < lo) {lo = $4} END {print (lo == "" || used < lo ? 0 : (used - lo) / 1024)}'
+  }
+else
+  free_pct() { awk '/MemTotal/{t = $2} /MemAvailable/{a = $2} END {printf "%d", a * 100 / t}' /proc/meminfo; }
+  pressure() {
+    awk '/^some/{split($2, a, "="); p = a[2]} END {print (p > 40 ? 4 : p > 10 ? 2 : 1)}' /proc/pressure/memory \
+      2>/dev/null || echo 1
+  }
+  mtime() { stat -c %Y "$1"; }
+  swap_rise() { echo 0; }
+fi
+started() { LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null; }
+
+# counts live slots into n and fresh and reads the signals. Drops dead slots only when given "prune", which only the
+# lock holder passes, so the status view never deletes a slot that is being written. Sets why to the first failing
+# check, or to nothing when 1 more agent may start.
+check() {
+  n=0 fresh=0; local now=$(date +%s) s st
+  for s in "$D"/slots/*; do
+    [[ -e $s ]] || continue
+    st=$(started "${s##*/}")
+    [[ -n $st && $st == "$(cat "$s" 2>/dev/null)" ]] || { [[ ${1:-} == prune ]] && rm -f "$s"; continue; }
+    n=$((n + 1)); (( now - $(mtime "$s") < 90 )) && fresh=$((fresh + 1))
+  done
+  pct=$(free_pct) lvl=$(pressure) rise=$(swap_rise) disk=$(df -Pk / | awk 'NR == 2 {printf "%d", $4 / 1048576}')
+  eff=$((pct - FRESH_PCT * fresh)) why=
+  if (( lvl >= 4 )); then why="critical pressure"
+  elif (( eff < MIN_FREE_PCT )); then why="$pct% free ($eff% after $fresh starting), needs $MIN_FREE_PCT%"
+  elif (( $(echo "$rise > $SWAP_RISE_GB" | bc) )); then why="swap grew $(printf %.1f "$rise") GB in 5 min"
+  elif (( disk < MIN_DISK_GB )); then why="$disk GB free on disk"
+  fi
+}
+
+LOG=$HOME/dev/data/mem-gate/decisions.jsonl; mkdir -p "${LOG%/*}"
+HOST=$(scutil --get LocalHostName 2>/dev/null || hostname -s)
+# appends 1 decision with the signals behind it: event (start, wait, give_up), then the seconds waited so far
+record() {
+  # 1 printf call, so lines from agents starting at the same moment don't interleave
+  printf '{"t":%d,"host":"%s","event":"%s","pid":%d,"cmd":"%s","waited_s":%d,"free_pct":%d,"pressure":%d,%s}\n' \
+    "$(date +%s)" "$HOST" "$1" "$pid" "$what" "$2" "$pct" "$lvl" "$(printf \
+    '"swap_rise_gb":%.2f,"disk_gb":%d,"agents":%d,"fresh":%d,"why":"%s","min_free_pct":"%s","swap_rise_max":"%s"' \
+    "$rise" "$disk" "$n" "$fresh" "$why" "$MIN_FREE_PCT" "$SWAP_RISE_GB")" >> "$LOG"
+}
+
+if [[ ${1:-} == -s ]]; then
+  check
+  printf '%d%% free, pressure %d, swap +%.1f GB in 5 min, %d GB disk, %d agents (%d starting): %s\n' "$pct" "$lvl" \
+    "$rise" "$disk" "$n" "$fresh" "${why:-1 more would start}"
+  exit 0
+fi
+if [[ ${1:-} == -p ]]; then pid=${2:?usage: mem-gate -p <pid>}; shift 2; what=$(ps -o comm= -p "$pid" 2>/dev/null)
+elif [[ ${1:-} == -- ]]; then pid=$$; shift; (( $# )) || { echo "usage: mem-gate -- <cmd>" >&2; exit 2; }
+  what="$*"
+else echo "usage: mem-gate -- <cmd> | -p <pid> | -s" >&2; exit 2; fi
+what=${what//[[:cntrl:]]/ }; what=${what//[\\\"]/}; what=${what:0:80}
+
+# takes the lock, tagged with this process's pid and start time. A lock whose owner is gone (or that never got its
+# tag within 10 s) is moved aside atomically and removed, so only 1 waiter can take it over.
+me="$$ $(started $$)"
+lock() {
+  local o
+  until mkdir "$D/lock" 2>/dev/null; do
+    o=$(cat "$D/lock/owner" 2>/dev/null)
+    if { [[ -n $o ]] && [[ $(started "${o%% *}") != "${o#* }" ]]; } ||
+      { [[ -z $o ]] && (( $(date +%s) - $(mtime "$D/lock" 2>/dev/null || date +%s) > 10 )); }; then
+      mv "$D/lock" "$D/lock.stale.$$" 2>/dev/null && rm -rf "$D/lock.stale.$$"
+    else
+      sleep 0.2
+    fi
+  done
+  echo "$me" > "$D/lock/owner"
+}
+# releases the lock only while this process still owns it
+unlock() { [[ $(cat "$D/lock/owner" 2>/dev/null) == "$me" ]] && rm -rf "$D/lock"; }
+
+waited=0
+while :; do
+  lock
+  check prune
+  if (( n == 0 )) || [[ -z $why ]]; then
+    started "$pid" > "$D/slots/.$pid.tmp" && mv "$D/slots/.$pid.tmp" "$D/slots/$pid"; unlock
+    record start $waited; break
+  fi
+  unlock
+  (( waited == 0 )) && { echo "mem-gate: waiting, $why ($n agents running)" >&2; record wait 0; }
+  (( waited >= MAX_WAIT_MIN * 60 )) &&
+    { echo "mem-gate: no room after $MAX_WAIT_MIN min ($why)" >&2; record give_up $waited; exit 75; }
+  sleep 15; waited=$((waited + 15))
+done
+(( pid == $$ )) && exec "$@"
+exit 0

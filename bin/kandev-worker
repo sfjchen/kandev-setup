@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""
+kandev-worker - keeps the standby kandev on the worker Mac (worker1) in step with the main Mac's, so the phone can
+run agents there with everything but the main Mac's local files, Chrome logins and Keychain keys. The 2 kandevs are
+separate (own database, tasks and board) and never sync tasks: each runs agents on its own Mac, and the main Mac's
+kandev still reaches the worker through its SSH executor profiles. The worker's has no automations, so nothing fires
+twice. Phone URL https://worker1.your-tailnet.ts.net (tailnet only, through kandev-proxy's compression).
+
+  kandev-worker match      puts the worker on the main Mac's kandev version and fork UI (rsyncs the dist, brew
+                           upgrade, LaunchAgent env 127.0.0.1 bind / Web Push subject / UI dir, ThrottleInterval 30),
+                           restarts it and checks /ready. kandev-sync runs it after each swap.
+  kandev-worker profiles   copies the claude-token-sp|se|pp secrets from the main kandev (in memory, never printed)
+                           and creates or updates the worker's Opus sp/se/pp, Codex and Antigravity profiles to match
+                           the main Mac's (mem-gate prefix, bypass mode), and turns on Web Push. Rerun after a
+                           token rotation.
+  kandev-worker check      prints the worker's version, profiles and serve target
+"""
+import json, os, plistlib, re, subprocess, sys, time, urllib.request
+
+H, M, W = "worker1", "http://127.0.0.1:38429", "http://127.0.0.1:48429"
+P = os.path.expanduser("~/Library/LaunchAgents/com.kdlbs.kandev.plist")
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", H]
+
+
+def req(base, method, path, body=None, tok=None):
+    """
+    Sends 1 JSON request to a kandev and returns the decoded reply, exiting with the error body on an HTTP error.
+    """
+    hd = {"Content-Type": "application/json"}
+    if tok:
+        hd["X-Kandev-Interim-Settings-Interlock"] = tok
+    r = urllib.request.Request(base + path, method=method, headers=hd,
+                               data=json.dumps(body).encode() if body is not None else None)
+    try:
+        return json.loads(urllib.request.urlopen(r, timeout=30).read() or b"null")
+    except urllib.error.HTTPError as e:
+        sys.exit(f"kandev-worker: {method} {path} -> {e.code} {e.read()[:300]!r}")
+
+
+def interlock(base):
+    """
+    Reads the settings interlock token a kandev puts in its SPA boot payload, needed for settings changes.
+    """
+    return re.search(r'InterlockToken":"([^"]+)"', urllib.request.urlopen(base + "/", timeout=15).read().decode())[1]
+
+
+def items(d, k):
+    """
+    Returns the list a kandev list endpoint wraps under key k (or the bare list).
+    """
+    return d.get(k, []) if isinstance(d, dict) else d
+
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "match":
+    env = plistlib.load(open(P, "rb"))["EnvironmentVariables"]
+    ver, dist = env["KANDEV_VERSION"], env["KANDEV_WEB_DIST_DIR"]
+    subprocess.run(SSH + ["mkdir -p ~/.kandev/web-dist"], check=True)
+    subprocess.run(["rsync", "-a", "--delete", dist + "/", f"{H}:.kandev/web-dist/{os.path.basename(dist)}/"],
+                   check=True)
+    # the worker side: upgrades when behind, rewrites the plist env, restarts and waits up to 90 s for /ready
+    sh = f"""
+P=~/Library/LaunchAgents/com.kdlbs.kandev.plist B=/usr/libexec/PlistBuddy v={ver}
+cur=$($B -c 'Print :EnvironmentVariables:KANDEV_VERSION' $P)
+[[ -d /opt/homebrew/Cellar/kandev/$v ]] || brew upgrade -q kdlbs/kandev/kandev
+[[ -d /opt/homebrew/Cellar/kandev/$v ]] || {{ print -u2 "kandev $v is not in brew yet"; exit 3 }}
+sed -i '' "s#/Cellar/kandev/$cur/#/Cellar/kandev/$v/#g" $P
+for kv in KANDEV_VERSION=$v KANDEV_SERVER_HOST=127.0.0.1 KANDEV_NOTIFICATIONS_WEBPUSHSUBJECT=https://example.com \\
+    KANDEV_WEB_DIST_DIR=$HOME/.kandev/web-dist/{os.path.basename(dist)}; do
+  $B -c "Delete :EnvironmentVariables:${{kv%%=*}}" $P 2>/dev/null
+  $B -c "Add :EnvironmentVariables:${{kv%%=*}} string ${{kv#*=}}" $P
+done
+p=$($B -c 'Print :EnvironmentVariables:PATH' $P)  # kandev needs lsof from /usr/sbin to reap orphaned agents
+[[ :$p: == *:/usr/sbin:* ]] || $B -c "Set :EnvironmentVariables:PATH $p:/usr/sbin:/sbin" $P
+$B -c 'Print :ThrottleInterval' $P >/dev/null 2>&1 || $B -c 'Add :ThrottleInterval integer 30' $P
+launchctl bootout gui/$UID/com.kdlbs.kandev 2>/dev/null
+for i in 1 2 3 4 5; do sleep 3; launchctl bootstrap gui/$UID $P 2>/dev/null && break; done
+for i in {{1..45}}; do
+  r=$(curl -sf --max-time 3 127.0.0.1:38429/ready)
+  [[ $r == *'"phase":"ready"'*'"version":"v'$v'"'* ]] && {{ print "worker kandev v$v ready"; exit 0 }}
+  sleep 2
+done
+print -u2 "worker kandev v$v not ready after 90 s"; exit 4
+"""
+    sys.exit(subprocess.run(SSH + ["zsh -l -s"], input=sh, text=True).returncode)
+
+if cmd in ("profiles", "check"):
+    tun = subprocess.Popen(SSH[:-1] + ["-o", "ExitOnForwardFailure=yes", "-N", "-L", "48429:127.0.0.1:38429", H])
+    try:
+        for _ in range(20):
+            if tun.poll() is not None:  # port taken: stops before secrets could go to whatever holds it
+                sys.exit("the tunnel to the worker could not open port 48429")
+            try:
+                urllib.request.urlopen(W + "/ready", timeout=2); break
+            except OSError:
+                time.sleep(0.5)
+        if cmd == "check":
+            print("version", json.loads(urllib.request.urlopen(W + "/ready").read()).get("version"))
+            for a in items(req(W, "GET", "/api/v1/agents"), "agents"):
+                for p in a.get("profiles", []):
+                    print(f"  {a['name']}: {p['name']} ({p.get('model')}, prefix {p.get('command_prefix')})")
+            print(subprocess.run(SSH + ["zsh -lc 'tailscale serve status | head -3'"], capture_output=True,
+                                 text=True).stdout.strip())
+            sys.exit(0)
+        tm, tw = interlock(M), interlock(W)
+        ms = {s["name"]: s["id"] for s in items(req(M, "GET", "/api/v1/secrets"), "secrets")}
+        ws = {s["name"]: s["id"] for s in items(req(W, "GET", "/api/v1/secrets"), "secrets")}
+        main = {p["name"]: (a["name"], p) for a in items(req(M, "GET", "/api/v1/agents"), "agents")
+                for p in a.get("profiles", [])}
+        wag = items(req(W, "GET", "/api/v1/agents"), "agents")
+        for a in wag:
+            have = {p["name"]: p["id"] for p in a.get("profiles", [])}
+            for nm, (an, mp) in main.items():
+                if an != a["name"] or not re.match(r"Opus · (sp|se|pp) |6\.2 Sol$|Gemini 4 Hydrogen$", nm):
+                    continue
+                body = {k: mp.get(k) for k in ("model", "mode", "auto_approve", "command_prefix", "enabled")}
+                acct = re.match(r"Opus · (sp|se|pp) ", nm)
+                if acct:
+                    sn = f"claude-token-{acct[1]}"
+                    v = req(M, "POST", f"/api/v1/secrets/{ms[sn]}/reveal", {}, tm)["value"]
+                    if sn in ws:
+                        req(W, "PUT", f"/api/v1/secrets/{ws[sn]}", {"value": v}, tw)
+                    else:
+                        ws[sn] = req(W, "POST", "/api/v1/secrets", {"name": sn, "value": v}, tw)["id"]
+                    del v
+                    body["env_vars"] = [{"key": "CLAUDE_CODE_OAUTH_TOKEN", "secret_id": ws[sn]}]
+                if nm in have:
+                    req(W, "PATCH", f"/api/v1/agent-profiles/{have[nm]}", body, tw); print("updated", nm)
+                else:
+                    req(W, "POST", f"/api/v1/agents/{a['id']}/profiles", {"name": nm, **body}, tw); print("created", nm)
+        # Web Push to the phone for questions, permission asks, failures and finished turns, always on here
+        if not any(p.get("type") == "webpush" for p in
+                   items(req(W, "GET", "/api/v1/notification-providers"), "providers")):
+            req(W, "POST", "/api/v1/notification-providers", {"name": "Web Push", "type": "webpush", "config": {},
+                "enabled": True, "events": ["session.clarification_requested", "session.permission_requested",
+                "session.failed", "session.turn_finished"]}); print("created Web Push")
+    finally:
+        tun.terminate()
+    sys.exit(0)
+
+sys.exit(__doc__)

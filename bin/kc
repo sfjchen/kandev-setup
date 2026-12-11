@@ -1,0 +1,100 @@
+#!/bin/zsh
+# kc - keeps API keys in macOS Keychain instead of plaintext .env files and loads them into 1 command's environment.
+# Keys sit in the login keychain under service "kc", account "<project>/<NAME>", readable by /usr/bin/security without
+# a prompt. Names (never values) are indexed in ~/.config/kc/<project>. Project defaults to the main checkout's folder
+# name (so worktrees share it), else the current folder's name.
+#   kc set NAME [-p project]          stores 1 key, value read from stdin (hidden prompt on a terminal)
+#   kc import <env file> [-p project] stores every KEY=VALUE line of an env file
+#   kc run [-p project] -- cmd ...    runs cmd with the project's keys exported
+#   kc ls [-p project]                lists key names
+#   kc rm NAME [-p project]           deletes 1 key
+#   kc push [host] [-p project]       copies every project's keys (or 1 project's) and index to host (default worker1),
+#                                     into its default keychain, the worker's password-less agents keychain. set,
+#                                     import and rm on the main Mac push or remove on the worker by themselves
+# Values never print: there is no get. Use `kc run -- printenv NAME` only in your own terminal.
+set -e
+self=${0:A}
+cmd=$1; (( $# )) && shift
+arg=
+[[ $cmd == (set|import|rm|push) && $# -gt 0 && $1 != -p ]] && { arg=$1; shift }
+proj=
+[[ $1 == -p ]] && { proj=$2; shift 2 }
+# push without -p copies every project
+all=; [[ $cmd == push && -z $proj ]] && all=1
+[[ $1 == -- ]] && shift
+[[ -z $proj ]] && { proj=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && proj=$proj:h ||
+  proj=$PWD; proj=$proj:t }
+idx=~/.config/kc/$proj
+mkdir -p ~/.config/kc
+
+#
+# Stores 1 value under the project's NAME and adds NAME to the index. Feeds the value to `security -i` on stdin so it
+# never appears in the process list.
+#
+put() {
+  local v=${2//\\/\\\\}; v=${v//\"/\\\"}
+  print -r -- "add-generic-password -U -s kc -a \"$proj/$1\" -T /usr/bin/security -w \"$v\"" | security -i >/dev/null
+  touch $idx; grep -qx -- $1 $idx || print -- $1 >> $idx
+}
+
+#
+# Mirrors a change to the worker Mac ($KC_MIRROR, default worker1) when run anywhere else: pushes the project after a
+# set or import, deletes the key there after rm. A worker that can't be reached only gets a note, so the local change
+# stands either way.
+#
+mirror() {
+  local h=${KC_MIRROR:-worker1}
+  [[ $(hostname -s) == $h ]] && return 0
+  if [[ $1 == push ]]; then $self push $h -p $proj >/dev/null 2>&1
+  else ssh -o BatchMode=yes -o ConnectTimeout=5 $h "~/dev/scripts/kc rm $arg -p $proj" >/dev/null 2>&1
+  fi || print -u2 "kc: $h not updated, run kc push $h -p $proj"
+}
+
+case $cmd in
+  set)
+    [[ -n $arg ]] || { print -u2 "usage: kc set NAME [-p project]"; exit 2 }
+    if [[ -t 0 ]]; then read -rs "val?value for $proj/$arg: "; print; else read -r val || [[ -n $val ]]; fi
+    put $arg $val; print "stored $proj/$arg"; mirror push ;;
+  import)
+    [[ -f $arg ]] || { print -u2 "no env file at $arg"; exit 2 }
+    n=0
+    while IFS= read -r line; do
+      [[ $line =~ '^(export +)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$' ]] || continue
+      v=$match[3]
+      if [[ $v == \"*\" || $v == \'*\' ]]; then v=${v:1:-1}
+      else v=${v%% \#*}; while [[ $v == *[[:space:]] ]]; do v=${v%?}; done; fi
+      put $match[2] $v; ((++n))
+    done < $arg
+    print "stored $n keys under $proj"; mirror push ;;
+  run)
+    (( $# )) || { print -u2 "usage: kc run [-p project] -- cmd ..."; exit 2 }
+    # a sandbox that blocks Keychain (Codex, Antigravity) gets no keys, with 1 note, instead of a failed command
+    miss=0
+    [[ -f $idx ]] && for k in ${(f)"$(<$idx)"}; do
+      v=$(security find-generic-password -s kc -a $proj/$k -w 2>/dev/null) && export $k=$v || ((++miss))
+    done
+    (( miss )) && print -u2 "kc: $miss key(s) of $proj unreadable here (Keychain blocked?)"
+    exec "$@" ;;
+  ls) [[ -f $idx ]] && cat $idx ;;
+  rm)
+    security delete-generic-password -s kc -a $proj/$arg >/dev/null 2>&1
+    [[ -f $idx ]] && { grep -vx -- $arg $idx > $idx.tmp || true; mv $idx.tmp $idx }
+    print "removed $proj/$arg"; mirror rm ;;
+  push)
+    h=${arg:-worker1}
+    ps=($proj); [[ -n $all ]] && ps=(~/.config/kc/*(N:t))
+    for p in $ps; do
+      [[ -f ~/.config/kc/$p ]] || continue
+      # hex-encodes each value so no quoting can break the `security -i` line, and pipes the lines over ssh so no
+      # value reaches a command line on either Mac
+      for k in ${(f)"$(<~/.config/kc/$p)"}; do
+        v=$(security find-generic-password -s kc -a $p/$k -w 2>/dev/null) || continue
+        # deletes first: -U on an existing item resets its access list, which needs a GUI prompt over ssh
+        print -r -- "delete-generic-password -s kc -a \"$p/$k\""
+        print -r -- "add-generic-password -s kc -a \"$p/$k\" -T /usr/bin/security -X $(print -rn -- $v | xxd -p | tr -d '\n')"
+      done | ssh -o BatchMode=yes -o ConnectTimeout=5 $h 'security -i >/dev/null 2>&1'
+      ssh -o BatchMode=yes -o ConnectTimeout=5 $h "mkdir -p ~/.config/kc && cat > ~/.config/kc/$p" < ~/.config/kc/$p
+      print "pushed $p ($(wc -l < ~/.config/kc/$p | tr -d ' ') keys) to $h"
+    done ;;
+  *) sed -n '2,14p' $self | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

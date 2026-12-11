@@ -1,0 +1,42 @@
+#!/usr/bin/env node
+/**
+ * kandev-ws - sends 1 request over kandev's WebSocket API (needed for automations, whose CRUD has no REST route)
+ * and prints the response payload as JSON.
+ *
+ *   kandev-ws <action> '<json payload>'      e.g. kandev-ws automation.list '{"workspace_id":"..."}'
+ *   kandev-ws <action> @file.json            reads the payload from a file
+ *
+ * Talks to ws://127.0.0.1:38429/ws (override with KANDEV_URL). Exits 1 on an error response or a 20 s timeout.
+ */
+const fs = require("fs");
+
+const [action, arg] = process.argv.slice(2);
+if (!action) {
+  console.error("usage: kandev-ws <action> '<json>'|@file");
+  process.exit(2);
+}
+const payload = arg ? JSON.parse(arg.startsWith("@") ? fs.readFileSync(arg.slice(1), "utf8") : arg) : {};
+const url = (process.env.KANDEV_URL || "http://127.0.0.1:38429").replace(/^http/, "ws") + "/ws";
+const id = `cli-${Date.now()}`;
+const ws = new WebSocket(url);
+const timer = setTimeout(() => {
+  console.error("timeout");
+  process.exit(1);
+}, 20000);
+
+ws.onopen = () => ws.send(JSON.stringify({ id, type: "request", action, payload, timestamp: new Date().toISOString() }));
+ws.onerror = (e) => {
+  console.error("websocket error", e.message || "");
+  process.exit(1);
+};
+/**
+ * Prints the reply that matches this request's id and exits with its status, ignoring broadcast notifications.
+ */
+ws.onmessage = (ev) => {
+  const msg = JSON.parse(ev.data);
+  if (msg.id !== id) return;
+  clearTimeout(timer);
+  console.log(JSON.stringify(msg.payload, null, 2));
+  ws.close();
+  process.exit(msg.type === "error" ? 1 : 0);
+};

@@ -1,0 +1,37 @@
+#!/bin/zsh
+# npx-direct - runs an `npx ... <pkg>@<version> [args]` launch as the package's own bin when that exact version is
+# already installed, so no `npm exec` parent process (~90 MB) stays alive next to it. Anything else, or a version
+# not installed yet, runs unchanged (npx installs it, and the next launch goes direct).
+# kandev's Claude profiles use it in their command prefix (`mem-gate -- npx-direct --`), since kandev starts its ACP
+# bridge with `npx --yes --prefer-offline --prefix ~/.kandev/managed-npm-runtime
+#   @agentclientprotocol/claude-agent-acp@V`.
+#   npx-direct [--] <command> [args...]      (symlinked into ~/.local/bin, which is on kandev's PATH)
+[[ $1 == -- ]] && shift
+[[ ${1:t} == npx ]] || exec "$@"
+# finds the package spec (the first non-flag argument after npx, skipping values of --prefix and --package)
+local -a rest; local spec= skip=0
+for a in "${@[2,-1]}"; do
+  if [[ -n $spec ]]; then rest+=("$a"); continue; fi
+  if (( skip )); then skip=0; continue; fi
+  case $a in --prefix|--package|-p) skip=1 ;; -*) ;; *) spec=$a ;; esac
+done
+[[ $spec == (@*/*|*)@[0-9]* ]] || exec "$@"
+bin=$(/usr/bin/python3 - "$spec" <<'PY'
+import glob, json, os, sys
+spec = sys.argv[1]
+name, ver = spec.rsplit("@", 1)
+roots = glob.glob(os.path.expanduser("~/.npm/_npx/*/node_modules")) + [
+    os.path.expanduser("~/.kandev/managed-npm-runtime/node_modules")]
+for r in roots:
+    pj = os.path.join(r, name, "package.json")
+    try: p = json.load(open(pj))
+    except (OSError, ValueError): continue
+    if p.get("version") != ver: continue
+    b = p.get("bin")
+    b = b if isinstance(b, str) else (b or {}).get(name.split("/")[-1]) or next(iter((b or {}).values()), None)
+    if b: print(os.path.join(r, name, b)); break
+PY
+)
+[[ -n $bin && -f $bin ]] || exec "$@"
+[[ -n $NPX_DIRECT_DRY ]] && { print node $bin $rest; exit 0; }
+exec node "$bin" "${rest[@]}"

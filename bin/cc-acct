@@ -1,0 +1,62 @@
+#!/bin/zsh
+# cc-acct - runs Claude Code on 1 of 3 accounts by short name, so terminal titles, banners and logins say which:
+#   sp  personal Max plan #1      ~/.claude-ultra
+#   se  team or enterprise seat   ~/.claude (the default dir), optional SSO
+#   pp  personal Max plan #2      ~/.claude-personal
+# Emails and org names come from env vars (see config/env.example): CC_SP_MAIL, CC_SP_ORG, CC_SE_MAIL, CC_SE_SSO=1,
+# CC_PP_MAIL, CC_PP_ORG.
+# Usage: cc-acct <sp|se|pp> [claude args]   zsh wraps it, so `claude sp`, `claude se -p ...` work
+#        cc-acct <sp|se|pp> login           signs that account in: prints the browser steps, runs the login with the
+#                                           right email (and SSO for se), then checks it landed on the right org
+#                                           and offers a retry when it did not
+#        cc-acct <sp|se|pp> status          prints email, org, plan and login expiry
+#        cc-acct -d <sp|se|pp>              prints the config dir, for scripts
+[[ -f ~/.config/kandev-setup/env ]] && source ~/.config/kandev-setup/env
+a=$1; shift
+[[ $a == -d ]] && { a=$1; dir_only=1; }
+case $a in
+  sp) dir=~/.claude-ultra; name="personal #1"; org=$CC_SP_ORG; mail=$CC_SP_MAIL; flags=() ;;
+  se) dir=~/.claude; name="team seat"; org=""; mail=$CC_SE_MAIL; flags=(${CC_SE_SSO:+--sso}) ;;
+  pp) dir=~/.claude-personal; name="personal #2"; org=$CC_PP_ORG; mail=$CC_PP_MAIL; flags=() ;;
+  *) print -u2 "usage: cc-acct <sp|se|pp> [login|status|claude args]"; exit 2 ;;
+esac
+[[ -n $dir_only ]] && { print $dir; exit 0; }
+# puts claude and the node it runs on in PATH, since launchd jobs start with a bare PATH and nvm's "lts/*" default
+# does not resolve there
+path=(~/.local/bin ${${:-~/.local/bin/claude}:A:h} $path)
+# the default dir must not be passed as CLAUDE_CONFIG_DIR, or claude looks for its config inside it
+[[ $a != se ]] && export CLAUDE_CONFIG_DIR=$dir
+[[ -t 2 && $1 != status ]] && print -n "\e]0;claude $a · $name\a" >&2
+
+# Prints "email|org|plan|expiry" from the login's own status.
+st() {
+  claude auth status 2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin)
+print("|".join(str(d.get(k) or "") for k in ("email","orgName","planTier","loginExpiresAt")))' 2>/dev/null
+}
+
+if [[ $1 == status ]]; then
+  IFS='|' read -r e o p x <<<"$(st)"; print "claude $a ($name) - ${e:-not logged in} · ${o} · ${p} · expires ${x[1,10]}"
+  exit 0
+fi
+if [[ $1 != login ]]; then
+  print -u2 "claude $a · $name"
+  exec claude "$@"
+fi
+for try in 1 2 3; do
+  print -P "%B== claude $a · $name ==%b"
+  print "In the browser: sign in as $mail${org:+ and pick the organization \"$org\"}."
+  [[ $a == se ]] && print "It goes through your SSO."
+  [[ $a == pp ]] && print "If the page shows another account instead, copy the URL printed below into a Chrome Incognito window."
+  [[ $a == sp ]] && print "If it skips the organization picker and you land in the team org, rerun and pick \"$org\"."
+  claude auth login --email $mail $flags
+  # 1 tiny call refreshes the stored account details, which the desktop app can overwrite for the default dir
+  claude -p --no-session-persistence --model haiku ok >/dev/null 2>&1
+  IFS='|' read -r e o p x <<<"$(st)"
+  # se is checked by plan, not org: the desktop app rewrites the default dir's stored org to its own
+  if [[ $e == $mail && ( $a == se && $p != max* || $a != se && $p == max* && ( -z $org || $o == $org ) ) ]]; then
+    print -P "%F{green}OK%f claude $a - $e · $o · $p · expires ${x[1,10]}"; exit 0
+  fi
+  print -P "%F{red}WRONG%f claude $a landed on ${e:-nothing} · ${o:-?}. Expected $mail${org:+ · $org}."
+  read -q "?Try again? [y/n] " || exit 1; print
+done
+exit 1

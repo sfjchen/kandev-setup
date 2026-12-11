@@ -1,0 +1,25 @@
+#!/bin/zsh
+# cu - starts an interactive Claude Code session for computer use (desktop control), which only interactive CLI sessions
+# on personal Max accounts have (not kandev's ACP sessions, not -p, not se, the team seat).
+#
+# Picks the account: sp, or pp after CU_SWITCH_DATE (YYYY-MM-DD). Names are cc-acct's.
+#   cu [sp|pp] [dir] [claude args...]   dir defaults to the current one
+# Turns computer-use on for the session's folder in that account's .claude.json (Claude Code keeps it per folder), so
+# no /mcp step is needed. macOS Accessibility and Screen Recording are already granted to Claude Code's helper app.
+[[ -f ~/.config/kandev-setup/env ]] && source ~/.config/kandev-setup/env
+a=sp
+[[ -n $CU_SWITCH_DATE && $(date +%F) > $CU_SWITCH_DATE ]] && a=pp
+[[ $1 == sp || $1 == pp ]] && { a=$1; shift; }
+[[ -d $1 ]] && { cd "$1"; shift; }
+python3 - "$(~/dev/scripts/cc-acct -d $a)/.claude.json" "$PWD" <<'PY'
+import json, os, sys
+f, cwd = sys.argv[1:]
+d = json.load(open(f))
+en = d.setdefault("projects", {}).setdefault(cwd, {}).setdefault("enabledMcpServers", [])
+if "computer-use" not in en:
+    en.append("computer-use")
+    json.dump(d, open(f + ".cu", "w"), indent=2)
+    os.replace(f + ".cu", f)
+PY
+echo "computer use on claude $a in $PWD"
+exec ~/dev/scripts/cc-acct $a "$@"

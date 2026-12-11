@@ -1,0 +1,33 @@
+#!/bin/zsh
+# agy-shim - installed by `agy-quota -I` as a copy at ~/.local/bin/agy, so every way agy starts (codex-ask/codex-do,
+# cap-eval, sub-ping, ljob jobs, kandev's ACP profiles, a terminal) passes the 95% weekly cap.
+# Free calls (/usage, mcp, plugin, models, help and the like) run straight through. Any other call asks agy-quota
+# first: at the cap it refuses with exit 3 and a quota message (codex-ask, cap-eval and kandev read it as a usage
+# limit), and when usage can't be read it refuses with exit 1, except a bare interactive `agy` in a terminal, so I
+# can still sign in. Otherwise it starts a watchdog and execs the real binary (~/.local/libexec/agy/agy) in this same
+# process, and the watchdog stops it once usage reaches the cap (checked every $AGY_QUOTA_POLL s, default 120).
+real=$HOME/.local/libexec/agy/agy q=$HOME/dev/scripts/agy-quota log=$HOME/dev/logs/agy-quota.log
+[[ -x $real ]] || { print -u2 "agy: no real binary at $real, run agy-quota -I"; exit 1; }
+case $1 in
+  usage|mcp|plugin|plugins|agent|agents|models|changelog|conversations|help|install|update|mic-serve) exec $real "$@" ;;
+  -h|--help|--version) exec $real "$@" ;;
+esac
+for (( i = 1; i < $#; i++ )); do
+  [[ ${@[i]} == (-p|--print|--prompt) && ${@[i+1]} == /usage* ]] && exec $real "$@"
+done
+msg=$($q 2>&1); rc=$?
+if (( rc == 3 )); then
+  print "$(date '+%F %T') refused agy ${1:-(interactive)} in $PWD: $msg" >>$log
+  print -u2 "agy: quota exceeded, usage limit held by agy-quota (RESOURCE_EXHAUSTED) - $msg"
+  exit 3
+elif (( rc )) && ! { (( $# == 0 )) && [[ -t 0 ]] }; then
+  print -u2 "agy: refused, $msg"
+  exit 1
+fi
+pp=$$
+( while sleep ${AGY_QUOTA_POLL:-120}; kill -0 $pp 2>/dev/null; do
+    $q -q; (( $? == 3 )) || continue
+    print "$(date '+%F %T') stopped agy pid $pp at the cap: $($q 2>&1)" >>$log
+    kill -TERM $pp; sleep 20; kill -KILL $pp 2>/dev/null; break
+  done ) </dev/null >/dev/null 2>&1 &!
+exec $real "$@"

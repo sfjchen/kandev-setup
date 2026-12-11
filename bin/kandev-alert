@@ -1,0 +1,47 @@
+#!/usr/bin/python3
+"""
+kandev-alert - posts an alert to the kandev automation "App failure triage" and checks that a run really started.
+kandev's webhook answers 200 even when it then skips the run (max_concurrent_runs reached), which silently lost every
+alert from 2026-12-04 to 12-09. So after the post, this looks up the run by delivery id in kandev's database
+(read-only) for up to 60 s, until a task exists. A repeat of a delivery id counts as sent when any earlier run
+for it is live, since kandev records the repeat as a skipped "duplicate". notify-me and health-watch both send through it.
+
+  kandev-alert <delivery id>     payload JSON on stdin, webhook secret from Keychain (kc project kandev)
+
+Exit: 0 a triage task exists, 1 the post failed, 4 kandev skipped or failed the run or made no task (reason on stderr).
+"""
+import os, sqlite3, subprocess, sys, time
+
+if len(sys.argv) != 2 or not sys.argv[1].isalnum():
+    sys.exit(__doc__)
+HOME, did = os.path.expanduser("~"), sys.argv[1]
+hook = open(os.path.join(HOME, "dev/data/health-watch/automation-id")).read().strip()
+script = (f'curl -sf --max-time 20 -X POST http://127.0.0.1:38429/api/v1/automations/webhook/{hook} '
+  f'-H "X-Webhook-Secret: $KANDEV_ALERT_SECRET" -H "X-Kandev-Delivery-ID: {did}" '
+  f"-H 'Content-Type: application/json' --data-binary @- >/dev/null")
+try:
+    ok = subprocess.run([os.path.join(HOME, "dev/scripts/kc"), "run", "-p", "kandev", "--", "sh", "-c", script],
+      input=sys.stdin.read(), text=True, capture_output=True, timeout=60).returncode == 0
+except subprocess.TimeoutExpired:
+    ok = False
+if not ok:
+    sys.exit(1)
+why = "no task appeared within 60 s"
+LIVE, DEAD = {"task_created", "succeeded", "scheduled_retry"}, {"skipped", "failed", "cancelled",
+  "retry_scheduling_failed"}
+for _ in range(60):
+    try:
+        db = sqlite3.connect(f"file:{HOME}/.kandev/data/kandev.db?mode=ro", uri=True, timeout=5)
+        rows = db.execute("select status, error_message from automation_runs where automation_id = ? and "
+          "json_extract(trigger_data, '$.delivery_id') = ? order by created_at desc", (hook, did)).fetchall()
+        db.close()
+    except sqlite3.Error as e:
+        rows, why = [], f"could not read kandev's database: {e}"
+    if any(r[0] in LIVE for r in rows):
+        sys.exit(0)
+    if rows and all(r[0] in DEAD for r in rows):
+        why = f"run {rows[0][0]}: {rows[0][1]}"
+        break
+    time.sleep(1)
+print(f"kandev-alert: {why}", file=sys.stderr)
+sys.exit(4)

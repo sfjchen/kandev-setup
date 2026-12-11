@@ -1,0 +1,155 @@
+#!/bin/zsh
+# Runs a command detached under launchd exactly once, for jobs that outlive a Claude session or a closed terminal.
+#   ljob <label> <command...>      start (refuses if <label> is already loaded)
+#   ljob -r [-o <path>]... <label> <command...>   start it on the worker Mac ($LJOB_HOST, default worker1) instead
+#   ljob -q <label>                prints running, done, failed or gone (unreachable when a remote job's host is)
+#   ljob -s                        list ljob jobs with state and marker
+# The job is a LaunchAgent plist (survives logout, unlike launchctl submit) with KeepAlive off, so a failing command
+# never relaunches in a loop (gen-ext relaunched for 10 h on Nov 15). Output is appended to ~/dev/logs/<label>.log,
+# never truncated. On exit it writes ~/dev/logs/<label>.done or <label>.failed (holding the exit code), posts a
+# notification, then unloads itself. A stale <label>.done/.failed is cleared at start. PATH includes ~/dev/scripts and
+# ~/.local/bin (codex).
+# The command runs under caffeinate -i: idle sleep paused every job and poll for hours on Nov 16 (a closed lid still
+# sleeps).
+# The job runs at nice 5, like heavy jobs, so the desktop app keeps the CPU it needs (3 s freezes on Nov 21 at load 20-45).
+# When a Claude session starts the job, its ids (desktop id or -, then CLI id) are saved in ~/dev/logs/<label>.owner.
+# The session hooks use it to make sure the job is watched and to hand the result back after a restart, and delete
+# it once the session has finished a turn after the job ended. Watch a job with `waitfor -t <max min> -j <label>`.
+# Remote jobs (-r) keep running when this Mac sleeps, restarts or loses wifi. The current directory must sit in a git
+# repo whose tracked files are clean and whose HEAD is pushed. The worker checks that commit out in the repo at the
+# same path (cloning it first if it is missing), by a fast-forward when it is the tip of the branch checked out there,
+# so the cron pull of ~/dev/scripts and ~/.claude keeps working, else detached, then starts the command there with its
+# own ljob. Untracked setup the job needs (.venv, data files) has to exist on the worker already, and 1 remote job runs
+# per repo at a time since they share that checkout. The label is the job's id: resubmitting the same label, commit
+# and command while it runs or after it ended starts nothing and prints its state, so a submit whose answer got lost
+# can simply be retried.
+# ~/dev/logs/<label>.remote here holds host, repo, subdirectory, commit and the -o paths. `ljob -q` (and through it
+# `waitfor -j` and the session hooks) asks the worker, and once the job has ended copies its log and every -o path
+# (relative to the job's directory) back to the same place here, then writes the .done/.failed marker here.
+L=~/dev/logs A=~/Library/LaunchAgents H=${LJOB_HOST:-worker1}
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2)
+
+# checks that a label is safe to use in file names and in a remote shell command
+chk() {
+  [[ $1 =~ '^[A-Za-z0-9._-]+$' ]] || { print -u2 "ljob: label must use only letters, digits, . _ -"; exit 2 }
+}
+
+# prints this Mac's state of job $1: done, failed, running or gone. The job writes its marker just before it
+# unloads, so a job that is not running gets 1 more look at the markers before it counts as gone.
+state() {
+  local i
+  for i in 1 2; do
+    [[ -e $L/$1.done ]] && { print done; return }
+    [[ -e $L/$1.failed ]] && { print failed; return }
+    launchctl print gui/$UID/dev.ljob.$1 2>/dev/null | grep -q 'state = running' && { print running; return }
+    (( i == 1 )) && sleep 2
+  done
+  print gone
+}
+
+if [[ $1 == -s ]]; then
+  for p in $A/dev.ljob.*.plist(N); do
+    n=${${p:t:r}#dev.ljob.}
+    st=$(launchctl print gui/$UID/dev.ljob.$n 2>/dev/null | awk '/state =/{print $3; exit}')
+    print "$n ${st:-unloaded} $([[ -e $L/$n.failed ]] && echo "failed rc=$(<$L/$n.failed)")"
+  done
+  for p in $L/*.remote(N); do
+    n=${p:t:r}
+    [[ -e $L/$n.done || -e $L/$n.failed ]] || print "$n on $(head -1 $p) (ljob -q $n asks it)"
+  done
+  exit 0
+fi
+
+if [[ $1 == -q ]]; then
+  n=${2:?usage: ljob -q <label>}; chk $n
+  [[ -e $L/$n.remote && ! -e $L/$n.done && ! -e $L/$n.failed ]] || { state $n; exit 0 }
+  r=("${(@f)$(<$L/$n.remote)}")
+  # line 1 is the state there, line 2 the exit code when it failed
+  out=("${(@f)$($SSH $r[1] "zsh -lc 'ljob -q $n; cat ~/dev/logs/$n.failed 2>/dev/null'" 2>/dev/null)}")
+  [[ $out[1] == (running|done|failed|gone) ]] || { print unreachable; exit 0 }
+  if [[ $out[1] == (done|failed) ]]; then
+    rsync -a "$r[1]:dev/logs/$n.log" $L/$n.log || { print unreachable; exit 0 }
+    d=$r[2]${r[3]:+/$r[3]}
+    for o in $r[5,-1]; do
+      mkdir -p ${d}/${o:h} && rsync -a "$r[1]:${(q)d}/${(q)${o%/}}" ${d}/${${o%/}:h}/ ||
+        print "# ljob: could not copy $o back from $r[1]" >> $L/$n.log
+    done
+    if [[ $out[1] == done ]]; then touch $L/$n.done; else print ${out[2]:-1} > $L/$n.failed; fi
+  fi
+  print $out[1]; exit 0
+fi
+
+if [[ $1 == -r ]]; then
+  shift; outs=()
+  while [[ $1 == -o ]]; do outs+=(${2:?usage: -o <path>}); shift 2; done
+  n=${1:?usage: ljob -r [-o <path>]... <label> <command...>}; shift; chk $n
+  (( $# )) || { print -u2 "usage: ljob -r [-o <path>]... <label> <command...>"; exit 2 }
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || { print -u2 "ljob -r: run it inside a git repo"; exit 2 }
+  rel=${PWD#$root}; rel=${rel#/}
+  [[ -z $(git status --porcelain --untracked-files=no) ]] ||
+      { print -u2 "ljob -r: commit first, tracked files changed"; exit 2 }
+  sha=$(git rev-parse HEAD); url=$(git remote get-url origin) || exit 2
+  git fetch -q origin; [[ -n $(git branch -r --contains $sha) ]] || { print -u2 "ljob -r: push $sha first"; exit 2 }
+  cmd=${(j: :)${(q)@}}; spec="$sha $cmd"
+  # the worker side: refreshes its scripts, returns the existing job for a repeated submit, refuses a busy or dirty
+  # checkout, then checks the commit out and starts the job with its own ljob
+  $SSH $H zsh -l -s <<EOF || exit $?
+n=${(qq)n} root=${(qq)root} rel=${(qq)rel} sha=${(qq)sha} url=${(qq)url} spec=${(qq)spec} L=~/dev/logs
+mkdir -p \$L; git -C ~/dev/scripts pull -q --ff-only 2>/dev/null
+if [[ -e \$L/\$n.spec && "\$(head -1 \$L/\$n.spec)" == "\$spec" ]]; then
+  s=\$(ljob -q \$n); [[ \$s != gone ]] && { print "ljob: \$n already \$s on \$(hostname -s)"; exit 0 }
+fi
+launchctl print gui/\$UID/dev.ljob.\$n &>/dev/null &&
+    { print -u2 "ljob: another job \$n is loaded on \$(hostname -s)"; exit 1 }
+for f in \$L/*.spec(N); do
+  m=\${f:t:r}
+  [[ \$m != \$n && "\$(sed -n 2p \$f)" == "\$root" && \$(ljob -q \$m) == running ]] &&
+    { print -u2 "ljob: \$m is running in \$root on \$(hostname -s)"; exit 4 }
+done
+[[ -d \$root/.git ]] || { mkdir -p \${root:h} && git clone -q \$url \$root } || exit 5
+git -C \$root diff --quiet HEAD || { print -u2 "ljob: \$root has uncommitted changes on \$(hostname -s)"; exit 1 }
+git -C \$root fetch -q origin || exit 5
+b=\$(git -C \$root symbolic-ref -q --short HEAD)
+if [[ -n \$b && "\$(git -C \$root rev-parse -q --verify origin/\$b)" == \$sha ]]; then
+  git -C \$root merge -q --ff-only origin/\$b || exit 5
+else
+  git -C \$root checkout -q --detach \$sha || exit 5
+fi
+print -r -- "\$spec"\$'\n'"\$root" > \$L/\$n.spec
+cd \$root/\$rel && ljob \$n $cmd >/dev/null
+EOF
+  mkdir -p $L; rm -f $L/$n.done $L/$n.failed $L/$n.owner
+  [[ -n $CLAUDE_CODE_SESSION_ID ]] && print -r -- ${CLAUDE_CODE_HOST_SESSION_ID:--} $CLAUDE_CODE_SESSION_ID > $L/$n.owner
+  print -lr -- $H $root "$rel" $sha $outs > $L/$n.remote
+  print "ljob: $n runs on $H. Watch it with Bash run_in_background: waitfor -t <max min> -j $n"
+  exit 0
+fi
+
+n=${1:?usage: ljob <label> <command...>}; shift; chk $n
+(( $# )) || { print -u2 "usage: ljob <label> <command...>"; exit 2 }
+launchctl print gui/$UID/dev.ljob.$n &>/dev/null && { print -u2 "ljob: $n is already loaded"; exit 1 }
+mkdir -p $L $A; rm -f $L/$n.done $L/$n.failed $L/$n.owner $L/$n.remote
+[[ -n $CLAUDE_CODE_SESSION_ID ]] && print -r -- ${CLAUDE_CODE_HOST_SESSION_ID:--} $CLAUDE_CODE_SESSION_ID > $L/$n.owner
+# the inner script: runs the command in the caller's directory, records the exit code, notifies, unloads the job
+inner="cd ${(q)PWD}; export PATH=\$HOME/dev/scripts:\$HOME/.local/bin:/opt/homebrew/share/google-cloud-sdk/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+print \"# ljob $n start \$(date -Iseconds) in \$PWD: ${(q)${(j: :)${(q)@}}}\"
+caffeinate -i ${(j: :)${(q)@}}
+rc=\$?; print \"# ljob $n exit \$rc \$(date -Iseconds)\"
+if (( rc )); then print \$rc > $L/$n.failed; else touch $L/$n.done; fi
+osascript -e \"display notification \\\"$n exit \$rc\\\" with title \\\"ljob\\\" sound name \\\"Glass\\\"\" 2>/dev/null
+rm -f $A/dev.ljob.$n.plist; launchctl bootout gui/\$UID/dev.ljob.$n"
+cat > $A/dev.ljob.$n.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.ljob.$n</string>
+  <key>ProgramArguments</key><array><string>/bin/zsh</string><string>-c</string><string>${${${inner//&/&amp;}//</&lt;}//>/&gt;}</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><false/>
+  <key>Nice</key><integer>5</integer>
+  <key>StandardOutPath</key><string>$L/$n.log</string>
+  <key>StandardErrorPath</key><string>$L/$n.log</string>
+</dict></plist>
+EOF
+launchctl bootstrap gui/$UID $A/dev.ljob.$n.plist &&
+    print "ljob: started $n, log $L/$n.log. Watch it with Bash run_in_background: waitfor -t <max min> -j $n"
