@@ -36,7 +36,7 @@ In each kandev agent profile, set `command_prefix` to `mem-gate --` and `CLAUDE_
 
 | Area | Scripts |
 |---|---|
-| Any device | `kandev-proxy`, `kandev-away`, `kandev-worker`, `kandev-sync`, `kandev-ws`, `kandev-backup`, `push-phone`, `notify-me`, `kandev-alert`, `main-watch` |
+| Any device | `kandev-proxy`, `kandev-away`, `kandev-sort`, `kandev-worker`, `kandev-sync`, `kandev-ws`, `kandev-backup`, `push-phone`, `notify-me`, `kandev-alert`, `main-watch` |
 | Accounts and vendors | `cc-acct`, `cc-accounts-sync`, `cu`, `codex-ask`, `codex-do`, `agy-quota`, `agy-shim`, `worker-quota`, `npx-direct` |
 | Long jobs and RAM | `ljob`, `waitfor`, `heavy`, `heavyq`, `mem-gate`, `mem-incidents`, `memguard`, `devreap` |
 | Routing | `cap-eval` (write your own `suite.jsonl` in `~/dev/data/capability-eval`) |
