@@ -132,6 +132,9 @@ idle() {
       and id != '${skip//[^a-f0-9-]/}'") || return 1
   (( n == 0 ))
 }
+# downloads the release while the network is up: both swaps on 2026-12-10 (9:15 and 11:10 PM) reached `brew upgrade`
+# only after the agents went idle, when DNS failed, and died there
+[[ $cur != $new ]] && brew fetch -q kdlbs/kandev/kandev
 waitmin=$([[ $1 == --swap ]] && echo 120 || echo 20)
 for i in {1..$waitmin}; do
   idle && break
@@ -141,7 +144,14 @@ done
 # builds the new plist beside the live one, so a failed edit leaves the live one untouched
 cp $P $P.prev; cp $P $P.next
 old=$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:KANDEV_WEB_DIST_DIR' $P)
-[[ $cur != $new ]] && brew upgrade -q kdlbs/kandev/kandev
+# installs from the cached download, retrying a few times if brew still needs the network and it is down
+if [[ $cur != $new ]]; then
+  for i in {1..5}; do
+    brew upgrade -q kdlbs/kandev/kandev && break
+    (( i == 5 )) && { log "brew upgrade failed 5 times; plist untouched"; exit 1 }
+    sleep 60
+  done
+fi
 sed -i '' "s#/Cellar/kandev/$cur/#/Cellar/kandev/$new/#g" $P.next
 /usr/libexec/PlistBuddy -c "Set :EnvironmentVariables:KANDEV_VERSION $new" \
   -c "Set :EnvironmentVariables:KANDEV_WEB_DIST_DIR $dist" $P.next
