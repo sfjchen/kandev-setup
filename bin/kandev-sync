@@ -1,9 +1,9 @@
 #!/bin/zsh
 # kandev-sync - moves my kandev onto the newest upstream release and carries my fork's changes onto it.
 # kandev runs as 2 halves that must match: the backend is the Homebrew release binary, and the web UI is my fork
-# (~/dev/kandev, branch $KANDEV_FORK_BRANCH, default "mine") built against the same release tag. So the sync:
-#   1. finds the newest release (brew), and stops with 0 when the installed one is current and $B already sits on it
-#   2. in the worktree ~/dev/kandev-sync, rebases $B's own commits (those not in upstream/main) onto the release tag,
+# (~/dev/kandev, branch jon) built against the same release tag. So the sync:
+#   1. finds the newest release (brew), and stops with 0 when the installed one is current and jon already sits on it
+#   2. in the worktree ~/dev/kandev-sync, rebases jon's own commits (those not in upstream/main) onto the release tag,
 #      on branch sync/v<version>. A conflict stops it with exit 2, leaving the rebase open there for the "kandev
 #      upstream sync" automation to resolve and continue with `kandev-sync --continue`
 #   3. runs the web typecheck and build (under heavy), copies dist to ~/.kandev/web-dist/<version>-<sha>
@@ -15,20 +15,19 @@
 #      /ready (startup done, new version) and / (UI served) for 90 s. A failed check restores the old plist and
 #      dist and restarts on them (exit 4); the old Cellar stays (no brew cleanup)
 #      then has the worker's standby kandev follow (kandev-worker match)
-#   5. force-pushes the built commit to origin/$B, leased on the origin/$B it started from, and moves local $B
-#      only when it has not moved since. It starts from whichever of $B and origin/$B contains the other, and stops
+#   5. force-pushes the built commit to origin/jon, leased on the origin/jon it started from, and moves local jon
+#      only when it has not moved since. It starts from whichever of jon and origin/jon contains the other, and stops
 #      with exit 5 (and an email) when they have diverged
-# Exit codes: 0 synced or current, 2 rebase conflict, 3 typecheck or build failed, 5 $B and origin/$B diverged,
+# Exit codes: 0 synced or current, 2 rebase conflict, 3 typecheck or build failed, 5 jon and origin/jon diverged,
 # 4 health check failed and rolled back, 75 busy (agents running; retry later). Logs to stdout. Runs from the
 # automation, or by hand.
 #   kandev-sync              syncs
 #   kandev-sync --continue   resumes after the conflicts in ~/dev/kandev-sync were resolved and `git add`ed
 #   kandev-sync -n           prints the installed, newest and fork versions and what it would do
-#   kandev-sync --ui         rebuilds and swaps in the UI even when the release is current, after new $B commits
+#   kandev-sync --ui         rebuilds and swaps in the UI even when the release is current, after new jon commits
 #   kandev-sync --swap <version> <sha> <session id>  (internal) steps 4-5 for a built dist, run detached
-[[ -f ~/.config/kandev-setup/env ]] && source ~/.config/kandev-setup/env
 setopt err_exit pipe_fail
-B=${KANDEV_FORK_BRANCH:-mine} R=~/dev/kandev W=~/dev/kandev-sync P=~/Library/LaunchAgents/com.kdlbs.kandev.plist L=gui/$UID/com.kdlbs.kandev
+R=~/dev/kandev W=~/dev/kandev-sync P=~/Library/LaunchAgents/com.kdlbs.kandev.plist L=gui/$UID/com.kdlbs.kandev
 unset npm_config_prefix  # kandev agents set it, and nvm refuses to load with it
 source ~/.nvm/nvm.sh --no-use >/dev/null; nvm use 24 >/dev/null  # --no-use: the "lts/*" default fails to resolve under launchd
 export HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_AUTO_UPDATE=1
@@ -68,22 +67,22 @@ new=$(brew info --json=v2 kdlbs/kandev/kandev |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["formulae"][0]["versions"]["stable"])')
 git -C $R fetch -q upstream --tags
 git -C $R fetch -q origin
-loc=$(git -C $R rev-parse $B) rem=$(git -C $R rev-parse origin/$B)
+loc=$(git -C $R rev-parse jon) rem=$(git -C $R rev-parse origin/jon)
 if git -C $R merge-base --is-ancestor $rem $loc; then src=$loc
 elif git -C $R merge-base --is-ancestor $loc $rem; then src=$rem
 else
-  log "$B and origin/$B have diverged; merge them by hand, then rerun"
-  ~/dev/scripts/notify-me "kandev sync stopped: $B diverged" "Local $B and origin/$B in ~/dev/kandev have \
+  log "jon and origin/jon have diverged; merge them by hand, then rerun"
+  ~/dev/scripts/notify-me "kandev sync stopped: jon diverged" "Local jon and origin/jon in ~/dev/kandev have \
 different commits. Merge them by hand; the next daily run continues." || true
   exit 5
 fi
 base=$(git -C $R merge-base $src upstream/main)
 on_tag=$(git -C $R merge-base --is-ancestor v$new $src && echo yes || echo no)
-log "installed $cur, newest $new, $B on v$new: $on_tag, $B's own commits: $(git -C $R rev-list --count $base..$src)"
+log "installed $cur, newest $new, jon on v$new: $on_tag, jon's own commits: $(git -C $R rev-list --count $base..$src)"
 [[ $1 == -n ]] && exit 0
 if [[ $1 != --continue ]]; then
   [[ $cur == $new && $on_tag == yes && $1 != --ui ]] && { log "current"; exit 0 }
-  # step 2: rebases $B's own commits onto the release tag in a separate worktree, leaving ~/dev/kandev untouched
+  # step 2: rebases jon's own commits onto the release tag in a separate worktree, leaving ~/dev/kandev untouched
   # an open rebase there holds conflicts being resolved, so it is never thrown away
   if [[ -d $W && -d $(git -C $W rev-parse --path-format=absolute --git-path rebase-merge) ]]; then
     log "a rebase is open in $W; resolve it and run kandev-sync --continue"; exit 2
@@ -123,11 +122,14 @@ if [[ $1 != --swap ]]; then
     exit 0
   fi
 fi
-# checks kandev's database (read-only) for working sessions, leaving out the sync automation's own
+# checks kandev's database (read-only) for working sessions, leaving out the sync automation's own. A CREATED session
+# untouched for 15 min never launched (its task went back to Backlog or Review) and holds no agent, so it doesn't count:
+# 5 such sessions held a swap on 2026-12-10.
 idle() {
   local n
   n=$(sqlite3 -readonly ~/.kandev/data/kandev.db "select count(*) from task_sessions
-    where state in ('RUNNING','STARTING','CREATED') and id != '${skip//[^a-f0-9-]/}'") || return 1
+    where (state in ('RUNNING','STARTING') or (state = 'CREATED' and updated_at > datetime('now', '-15 minutes')))
+      and id != '${skip//[^a-f0-9-]/}'") || return 1
   (( n == 0 ))
 }
 waitmin=$([[ $1 == --swap ]] && echo 120 || echo 20)
@@ -181,16 +183,16 @@ log "running v$new with UI $sha"
 # brings the worker's standby kandev onto the same version and UI; its failure never undoes this swap
 ~/dev/scripts/kandev-worker match || log "the worker kandev did not follow, rerun kandev-worker match"
 
-# step 5: publish the synced fork. ~/dev/kandev follows only when it is on $B with a clean tree, else it keeps its
-# checkout and $B waits on origin.
+# step 5: publish the synced fork. ~/dev/kandev follows only when it is on jon with a clean tree, else it keeps its
+# checkout and jon waits on origin.
 source $S
 built=$(git -C $R rev-parse $sha)
-git -C $R push -q --force-with-lease=$B:$rem origin ${built}:refs/heads/$B
+git -C $R push -q --force-with-lease=jon:$rem origin ${built}:refs/heads/jon
 cd ~; git -C $R worktree remove --force $W
-if [[ $(git -C $R rev-parse $B) != $loc ]]; then log "local $B moved during the sync, so it was left as is"
-elif [[ $(git -C $R branch --show-current) != $B ]]; then git -C $R branch -f $B $built
+if [[ $(git -C $R rev-parse jon) != $loc ]]; then log "local jon moved during the sync, so it was left as is"
+elif [[ $(git -C $R branch --show-current) != jon ]]; then git -C $R branch -f jon $built
 elif [[ -z $(git -C $R status --porcelain) ]]; then git -C $R reset -q --hard $built
-else log "~/dev/kandev has uncommitted work on $B, so local $B was not moved; origin/$B has the sync"; fi
+else log "~/dev/kandev has uncommitted work on jon, so local jon was not moved; origin/jon has the sync"; fi
 git -C $R branch -D sync/v$new >/dev/null
 for d in ~/.kandev/web-dist/*(N/om[4,-1]); do rm -rf $d; done
-log "$B moved to v$new + $(git -C $R rev-list --count v$new..$B) own commits and pushed"
+log "jon moved to v$new + $(git -C $R rev-list --count v$new..jon) own commits and pushed"
