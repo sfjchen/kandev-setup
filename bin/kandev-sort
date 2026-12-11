@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""
+kandev-sort - files kandev tasks that have no repository under the project they belong to, so they group by project
+in the sidebar and on the Now screen, and an agent started later gets that project's checkout.
+
+For each unarchived task with no repository it weighs, in order:
+  1. a "Folder: <path>" line (ccd-to-kandev imports carry the app chat's folder)
+  2. absolute paths in the title or description that sit inside a repository's local folder
+  3. the repository's name or 1 of its aliases (ALIASES below) as a whole word in the title or description
+and files the task only when 1 repository clearly wins (the top score is at least 2 and over twice the runner-up). A task
+whose agent has already run (session_count > 0) keeps its setup, since a repository added mid-task would change the
+next turn's checkout: those are listed as "would file" but left alone, unless -a is given.
+Chats whose folder is no kandev project (the app's scratch-workspaces, ~/dev/goonies) stay unfiled.
+
+  kandev-sort          files the clear Backlog tasks and prints each move
+  kandev-sort -n       prints what it would do, changes nothing
+  kandev-sort -a       also files tasks whose agent already ran
+Runs every 10 min from launchd (local.kandev-sort). Talks to http://127.0.0.1:38429 (KANDEV_URL overrides).
+"""
+import json, os, re, sys, urllib.request
+
+BASE = os.environ.get("KANDEV_URL", "http://127.0.0.1:38429")
+WS = "0aadf690-3adb-42ee-b0ee-855b18549f0e"
+HOME = os.path.expanduser("~")
+# extra words that name a repository, besides its own name
+ALIASES = {
+    "jon-fun": ["sfjc.dev", "sfjc", "jon fun", "daily games", "wordle", "connections", "kabloom", "poople"],
+    "house-tracker": ["house hub", "house tracker", "houses.sfjc.dev", "airbnb", "zillow", "renter", "renters"],
+    "kandev": ["kandev ui", "now screen", "now page", "kandev fork"],
+    "kandev-setup": ["kandev-setup", "mem-gate", "kandev-worker", "kandev-proxy", "kandev-sync"],
+    "agent-scripts": ["dev/scripts", "ljob", "waitfor", "codex-ask", "worker-quota"],
+    "claude-config": ["claude.md", "agents.md"],
+    "personal-finance": ["personal finance", "personal-finance", "net worth", "transactions", "plaid"],
+    "accountable-ft": ["accountable", "accountable-ft"],
+    "callmoves": ["callmoves", "call moves"],
+    "claude-usage-ping": ["usage ping", "claude-usage-ping"],
+    "sfjc-probe-data": ["probe data", "sfjc-probe"],
+}
+
+
+def api(path, body=None, method=None):
+    """
+    Calls the kandev API and returns the parsed JSON.
+    """
+    req = urllib.request.Request(BASE + path, method=method or ("POST" if body is not None else "GET"),
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=30).read() or b"{}")
+
+
+def tasks():
+    """
+    Returns every task in the workspace from the sidebar query, page by page.
+    """
+    out, page = [], 1
+    while True:
+        res = api(f"/api/v1/workspaces/{WS}/sidebar/query", {"page": page, "page_size": 100})
+        out += [e["task"] for e in res.get("entries", []) if e.get("kind") == "task" and e.get("task")]
+        if not res.get("has_next"):
+            return out
+        page += 1
+
+
+# folders a project lived in before it moved to ~/dev, as older chats recorded them
+OLD_FOLDERS = {"~/Desktop/Jon-fun": "jon-fun"}
+# "kandev" names the tool every task runs in more often than the kandev repository, so its bare name counts 1
+WEAK_NAMES = {"kandev"}
+# lines every imported chat brief carries (transcript and memory paths under ~/.claude, the closing instructions),
+# which say nothing about the task's project
+BOILERPLATE = re.compile(r"^(?:Transcript|Memories from that chat|First step):.*$", re.M)
+
+
+def score(text, repos):
+    """
+    Scores each repository against a task's text and returns (best id, best score, runner-up score).
+    """
+    text = BOILERPLATE.sub("", text)
+    low = text.lower()
+    pts = {r["id"]: 0 for r in repos}
+    folder = re.search(r"^Folder: (\S[^\n(]*?)\s*(?:\(|$)", text, re.M)
+    if folder:
+        tilde = folder.group(1).replace(HOME, "~").rstrip("/")
+        old = next((n for f, n in OLD_FOLDERS.items() if (tilde + "/").startswith(f + "/")), None)
+        hit = next((r for r in repos if r["name"] == old), None)
+        if hit:
+            return hit["id"], 10, 0
+    if folder and "/scratch-workspaces/" in folder.group(1):
+        return None, 0, 0
+    if folder and folder.group(1).rstrip("/") not in (HOME, "~") and not any(
+            r.get("local_path") and (os.path.expanduser(folder.group(1)) + "/").startswith(r["local_path"] + "/")
+            for r in repos):
+        return None, 0, 0  # the chat ran in a folder that is no kandev project (e.g. ~/dev/goonies)
+    paths = re.findall(r"(?:~|" + re.escape(HOME) + r")(/[\w./-]+)", text)
+    for r in repos:
+        root = (r.get("local_path") or "").replace(HOME, "")
+        if not root:
+            continue
+        if folder and (folder.group(1).replace(HOME, "~") + "/").startswith("~" + root + "/"):
+            pts[r["id"]] += 10
+        pts[r["id"]] += 2 * sum(1 for p in paths if (p + "/").startswith(root + "/"))
+        for w in [r["name"]] + ALIASES.get(r["name"], []):
+            if re.search(r"(?<![\w-])" + re.escape(w.lower()) + r"(?![\w-])", low):
+                pts[r["id"]] += 2 if w == r["name"] and w not in WEAK_NAMES else 1
+    ranked = sorted(pts.items(), key=lambda kv: -kv[1])
+    (best, s1), s2 = ranked[0], ranked[1][1] if len(ranked) > 1 else 0
+    return best, s1, s2
+
+
+def main():
+    """
+    Files each clear task and prints what it did.
+    """
+    dry, all_ = "-n" in sys.argv, "-a" in sys.argv
+    repos = api(f"/api/v1/workspaces/{WS}/repositories").get("repositories", [])
+    name = {r["id"]: r["name"] for r in repos}
+    moved = held = 0
+    for t in tasks():
+        if t.get("repositories") or t.get("archived_at"):
+            continue
+        best, s1, s2 = score(f'{t.get("title", "")}\n{t.get("description", "")}', repos)
+        if not best or s1 < 2 or s1 <= 2 * s2:
+            continue
+        ran = (t.get("session_count") or 0) > 0
+        act = "would file" if dry or (ran and not all_) else "filed"
+        if act == "filed":
+            api(f"/api/v1/tasks/{t['id']}", {"repositories": [{"repository_id": best}]}, "PATCH")
+            moved += 1
+        else:
+            held += 1
+        if act == "filed" or dry:  # the launchd log keeps only real moves
+            print(f"{act}: {t['title'][:60]} -> {name[best]} (score {s1} vs {s2}{', agent ran' if ran else ''})")
+    if moved or dry:
+        print(f"{moved} filed, {held} left as is", file=sys.stderr)
+
+
+main()
