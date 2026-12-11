@@ -173,6 +173,13 @@ healthy() {
   done
   return 1
 }
+# rechecks right before the restart, since an agent can launch while the plist is prepared (and the brew upgrade
+# runs): waits up to 10 more min for it, else puts the old plist back and leaves the swap to the next run
+for i in {1..10}; do
+  idle && break
+  (( i == 10 )) && { cp $P.prev $P; log "an agent started during the swap prep; plist restored, rerun later"; exit 75 }
+  sleep 60
+done
 restart
 if ! healthy $new $dist; then
   log "v$new failed its health check, rolling back to v$cur"
