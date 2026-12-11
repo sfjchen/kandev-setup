@@ -9,6 +9,8 @@ Antigravity's come from agy-quota (free `agy -p /usage`), whose week counts agai
 short under 15% (5-hour) or 5% (Codex week), and Antigravity's week as short once agy-quota holds it.
   worker-quota        prints both and the verdict
   worker-quota -n     never sends the Codex refresh turn
+  worker-quota -j     prints JSON instead, for the kandev Now screen's AI accounts strip (meters plugin):
+                      {"codex": {"ok", "text", "windows": [{"name", "left", "reset"}]}, "agy": {...}, "go": "codex"}
 """
 import glob, json, os, re, subprocess, sys, time
 
@@ -33,16 +35,17 @@ def codex():
             '--skip-git-repo-check', 'Reply with the word ok.'], cwd='/tmp', capture_output=True, timeout=120)
         rec, age = codex_record()
     if rec is None:
-        return False, 'no record', None
+        return False, 'no record', None, []
     why = rec.get('rate_limit_reached_type')
     p, s = rec.get('primary'), rec.get('secondary')
     if not p or not s:
-        return False, f'out ({why or "no limits reported"}), no reset time', None
+        return False, f'out ({why or "no limits reported"}), no reset time', None, []
     left5, leftw = 100 - p['used_percent'], 100 - s['used_percent']
     waits = [w['resets_at'] for w, left, low in ((p, left5, MIN5H), (s, leftw, MINWK)) if left < low]
     waits = [t for t in waits if t > time.time()]
     text = f'5h {left5:.0f}% left (resets {clock(p["resets_at"])}), week {leftw:.0f}% left (resets {clock(s["resets_at"])})'
-    return not waits and not why, text + (f', {why}' if why else ''), max(waits) if waits else None
+    wins = [{'name': '5h', 'left': left5, 'reset': p['resets_at']}, {'name': '7d', 'left': leftw, 'reset': s['resets_at']}]
+    return not waits and not why, text + (f', {why}' if why else ''), max(waits) if waits else None, wins
 
 
 def agy():
@@ -59,7 +62,9 @@ def agy():
       f'{s["h5_left"]:.0f}% left (resets {clock(s["h5_reset"])})')
     text = (f'5h {text5}, week {s["left"]:.0f}% left (resets {clock(s["week_reset"])}), cap {s["cap"]:.0f}% used' +
             (' (forced)' if s['forced'] else ''))
-    return s['ok'] and not waits, text, max(waits) if waits else None
+    wins = [{'name': '5h', 'left': None if s['h5_disabled'] else s['h5_left'], 'reset': s['h5_reset']},
+            {'name': '7d', 'left': s['left'], 'reset': s['week_reset']}]
+    return s['ok'] and not waits, text, max(waits) if waits else None, wins
 
 
 def clock(t):
@@ -72,8 +77,13 @@ for name, fn in (('codex', codex), ('agy', agy)):
     try:
         res[name] = fn()
     except Exception as e:
-        res[name] = (False, f'could not read ({e})', None)
-    print(f'{name}: {"ok" if res[name][0] else "short"} - {res[name][1]}')
+        res[name] = (False, f'could not read ({e})', None, [])
 go = [n for n in ('codex', 'agy') if res[n][0]]
 resets = [r[2] for r in res.values() if r[2]]
+if '-j' in sys.argv:
+    print(json.dumps({**{n: {'ok': r[0], 'text': r[1], 'windows': r[3]} for n, r in res.items()},
+                      'go': go[0] if go else None}))
+    sys.exit(0)
+for name, r in res.items():
+    print(f'{name}: {"ok" if r[0] else "short"} - {r[1]}')
 print('GO ' + go[0] if go else 'WAIT ' + (clock(min(resets) + 300) if resets else 'unknown'))
