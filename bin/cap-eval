@@ -18,7 +18,7 @@ import argparse, concurrent.futures as cf, json, os, random, re, shutil, statist
 
 D = os.path.expanduser("~/dev/data/capability-eval")
 SUITE, RUNS, GRADES, ROUTE = (f"{D}/{x}" for x in ("suite.jsonl", "runs.jsonl", "grades.jsonl", "routing.json"))
-MODEL = {"claude": "claude-opus-5-5", "codex": "gpt-6.2-sol", "agy": "gemini-4-hydrogen"}
+MODEL = {"claude": "claude-opus-5-6", "codex": "gpt-6.2-sol", "agy": "gemini-4-hydrogen"}
 AGY_SET = json.dumps({"agentMode": "", "toolPermission": "request-review", "enableTerminalSandbox": True,
   "permissions": {"deny": ["write_file(*)", "read_url(*)", "command(*)"]}})
 AGY_WSET = json.dumps({"agentMode": "auto", "permissions": {"deny": ["command(sudo)", "command(git push)"]}})
@@ -134,7 +134,9 @@ def grade(a):
     """
     Blind-grades each category's latest answers with each grader not yet run on it, and appends to grades.jsonl.
     """
-    runs = [r for r in rows(RUNS) if not r["err"] and r["out"].strip() and not r.get("tests")]
+    # grades only the current models, so a replaced model's old answers never average into its successor's score
+    runs = [r for r in rows(RUNS) if not r["err"] and r["out"].strip() and not r.get("tests") and
+        r["model"] == MODEL[r["agent"]]]
     items = {i["id"]: i for i in rows(SUITE)}
     have = {(g["cat"], g["grader"], g["key"]) for g in rows(GRADES)}
     jobs = []
@@ -209,7 +211,7 @@ def report(a):
     print("\nbuilds (hidden tests passed, own tests written, median secs)")
     cb = {}
     for r in rows(RUNS):
-        if r.get("tests"): cb.setdefault((r["item"], r["agent"]), []).append(r)
+        if r.get("tests") and r["model"] == MODEL[r["agent"]]: cb.setdefault((r["item"], r["agent"]), []).append(r)
     for (it, ag), rs in sorted(cb.items()):
         print(f"{it:20} {ag:6} n={len(rs)} pass={sum(r['tests']['pass'] for r in rs)}/{sum(r['tests']['total'] for r in rs)} "
           f"own={st.mean(r['tests']['own_tests'] for r in rs):.1f} sec={st.median(r['secs'] for r in rs):.0f}")
